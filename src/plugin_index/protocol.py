@@ -11,6 +11,7 @@ from packaging.version import Version
 
 PLUGIN_ID_PATTERN = re.compile(r'(?!\.{1,2}$)[^/\\:*?"<>|\s\x00-\x1f]+')
 MAX_BYTES = 8 * 1024 * 1024
+PACKAGE_NAME_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 TEXT_FIELDS = (
     "package_name",
     "plugin_name",
@@ -55,7 +56,7 @@ def validate_entries(raw: object) -> list[dict]:
         if any(not isinstance(item[field], str) for field in TEXT_FIELDS):
             raise ValueError("plugin text fields must be strings")
         package, identity = item["package_name"], item["plugin_name"]
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", package):
+        if not PACKAGE_NAME_PATTERN.fullmatch(package):
             raise ValueError("invalid package name")
         if not PLUGIN_ID_PATTERN.fullmatch(identity):
             raise ValueError("invalid plugin identity")

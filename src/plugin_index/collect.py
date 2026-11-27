@@ -5,11 +5,13 @@ import json
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
+from .blacklist import Blacklist
 from .changelog import fetch_markdown, release_notes
 from .http import get_json
 from .metadata import parse_project
@@ -25,6 +27,14 @@ from .protocol import (
 PYPI = "https://pypi.org"
 _SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _PackageResult:
+    name: str
+    draft: dict | None = None
+    error: str | None = None
+    blocked: bool = False
 
 
 def read_public_catalog(public_url: str, *, get=get_json) -> dict | None:
@@ -68,6 +78,7 @@ def collect(
     previous: dict | None,
     packages: list[str],
     known_packages: tuple[str, ...] = (),
+    blacklist: Blacklist | None = None,
     discover: bool = False,
     get=get_json,
     discovery=discover_packages,
@@ -86,21 +97,30 @@ def collect(
         package_key(item["package_name"]): item for item in (previous or {}).get("plugins", [])
     }
     known = prior_entries.keys() | {package_key(name) for name in known_packages}
-    names = configured | known
+    blacklist = blacklist or Blacklist()
+    required = configured | known
+    names = required.copy()
     if discover:
         names.update(package_key(name) for name in discovery())
+    blocked = names & blacklist.packages
+    names -= blocked
 
-    def read(name: str) -> tuple[str, dict | None, str | None]:
-        """读取单个包的公开元数据；明确下架可移除，网络错误与失效声明保留为失败结果。"""
+    def read(name: str) -> _PackageResult:
+        """读取单个包的公开元数据，按项目归属过滤后再校验插件声明。"""
         try:
             payload = get(f"{PYPI}/pypi/{quote(name, safe='')}/json")
             if not isinstance(payload, dict) or not isinstance(payload.get("info"), dict):
                 raise ValueError("PyPI response missing info")
+            if blacklist.blocks_publisher(payload):
+                project_name = payload["info"].get("name")
+                if not isinstance(project_name, str) or package_key(project_name) != name:
+                    raise ValueError("PyPI package identity mismatch")
+                return _PackageResult(name, blocked=True)
             parsed = parse_project(payload)
             if parsed is None:
-                if name in known | configured:
+                if name in required:
                     raise ValueError("known plugin declaration is invalid")
-                return name, None, None
+                return _PackageResult(name)
             draft, link = parsed
             if package_key(draft["package_name"]) != name:
                 raise ValueError("PyPI package identity mismatch")
@@ -110,19 +130,23 @@ def collect(
             )
             draft["changelog"] = release_notes(link, payload, history, fetch=fetch_notes)
             validate_entries([draft])
-            return name, draft, None
+            return _PackageResult(name, draft=draft)
         except HTTPError as error:
             if error.code == 404 and name not in configured:
-                return name, None, None
-            return name, None, f"HTTP {error.code}"
+                return _PackageResult(name)
+            return _PackageResult(name, error=f"HTTP {error.code}")
         except (OSError, ValueError, TypeError) as error:
-            return name, None, type(error).__name__
+            return _PackageResult(name, error=type(error).__name__)
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(read, sorted(names)))
-    failures = [(name, error) for name, _, error in results if error]
-    drafts = [draft for _, draft, _ in results if draft is not None]
-    if failures and (not drafts or any(name in known | configured for name, _ in failures)):
+    blocked.update(result.name for result in results if result.blocked)
+    failures = [(result.name, result.error) for result in results if result.error]
+    drafts = [result.draft for result in results if result.draft is not None]
+    # 已知插件被封禁时，允许目录合法变空，未知候选失败不妨碍下架。
+    if failures and (
+        any(name in required for name, _ in failures) or (not drafts and not (known & blocked))
+    ):
         raise ValueError(f"catalog incomplete; keep published catalog: {failures}")
     for name, error in failures:
         log.warning("Skipping unknown candidate %s: %s", name, error)
@@ -131,6 +155,7 @@ def collect(
         "changed": previous is None or document["revision"] != previous["revision"],
         "checked_packages": len(names),
         "plugins": len(drafts),
+        "blocked": sorted(blocked),
         "skipped": failures,
     }
 
@@ -140,6 +165,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--public-url", default=os.environ.get("AUTOMAS_PUBLIC_URL", ""))
     parser.add_argument("--packages", type=Path, default=Path("config/packages.json"))
+    parser.add_argument("--blacklist", type=Path, default=Path("config/blacklist.json"))
     parser.add_argument("--output", type=Path, default=Path("api/v1/plugins.json"))
     parser.add_argument("--report", type=Path, default=Path("collect-report.json"))
     parser.add_argument("--discover", action="store_true")
@@ -147,6 +173,7 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
+        blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
         source_revision = None
@@ -160,6 +187,7 @@ def main() -> int:
             previous=previous,
             packages=packages,
             known_packages=known_packages,
+            blacklist=blacklist,
             discover=args.rebuild or args.discover or previous is None,
         )
         if source_revision is not None:

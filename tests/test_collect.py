@@ -12,8 +12,9 @@ import jsonschema
 import pytest
 
 from plugin_index import http
-from plugin_index.collect import collect, read_public_catalog
-from plugin_index.protocol import build_catalog, validate_catalog
+from plugin_index.blacklist import Blacklist
+from plugin_index.collect import collect, main, read_public_catalog
+from plugin_index.protocol import build_catalog, content_revision, validate_catalog
 
 
 def _index_response(url, content_type, body):
@@ -142,6 +143,121 @@ def test_explicit_removal_and_nonprefix_registration(catalog, project):
 
     document, _ = collect(previous=catalog, packages=["unprefixed-adapter"], get=get)
     assert [entry["package_name"] for entry in document["plugins"]] == ["unprefixed-adapter"]
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, rebuild):
+    """刷新和重建都过滤已知的被封禁包，省去逐包请求。"""
+    public_url = "https://data.auto-mas.top/api/v1/files/a/b/c/download"
+    if rebuild:
+        catalog["schema_version"] = 1
+        for entry in catalog["plugins"]:
+            del entry["changelog"]
+        catalog["revision"] = content_revision(catalog["plugins"], schema_version=1)
+
+    def open_catalog(request, *, timeout):
+        if request.full_url == public_url:
+            return BytesIO(json.dumps(catalog).encode("utf-8"))
+        assert rebuild and request.full_url == "https://pypi.org/simple/"
+        return _index_response(request.full_url, request.headers["Accept"], b'{"projects": []}')
+
+    config = tmp_path / "config"
+    config.mkdir()
+    packages = [] if rebuild else ["auto-mas-demo"]
+    (config / "packages.json").write_text(json.dumps(packages), encoding="utf-8")
+    (config / "blacklist.json").write_text('{"packages": ["Auto_Mas.Demo"]}', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("plugin_index.http.urlopen", open_catalog)
+    args = ["plugin-index", "--public-url", public_url]
+    if rebuild:
+        args.append("--rebuild")
+    monkeypatch.setattr("sys.argv", args)
+
+    assert main() == 0
+    document = json.loads((tmp_path / "api/v1/plugins.json").read_text(encoding="utf-8"))
+    report = json.loads((tmp_path / "collect-report.json").read_text(encoding="utf-8"))
+    assert document["plugins"] == []
+    assert document["revision"] != catalog["revision"]
+    assert report["blocked"] == ["auto-mas-demo"]
+    assert report["checked_packages"] == 0
+    if rebuild:
+        assert document["schema_version"] == 2
+        assert report["source_revision"] == catalog["revision"]
+
+
+@pytest.mark.parametrize(
+    ("field", "ownership"),
+    [
+        ("pypi_users", {"roles": [{"role": "Owner", "user": "Blocked-Account"}]}),
+        (
+            "pypi_users",
+            {
+                "roles": [
+                    {"role": "Owner", "user": "another-user"},
+                    {"role": "Maintainer", "user": "Blocked-Account"},
+                ]
+            },
+        ),
+        ("pypi_organizations", {"organization": "Blocked-Account", "roles": []}),
+    ],
+)
+def test_publisher_blacklist_applies_to_all_candidates(catalog, project, field, ownership):
+    def get(url):
+        name = url.split("/")[-2]
+        result = deepcopy(project)
+        result["info"]["name"] = name
+        if name == "auto-mas-allowed":
+            result["info"]["author"] = "Blocked-Account"
+            result["ownership"] = {"organization": None, "roles": []}
+        else:
+            result["ownership"] = ownership
+            if name == "auto-mas-demo":
+                result["info"]["keywords"] = ""
+        return result
+
+    document, report = collect(
+        previous=catalog,
+        packages=["manual-adapter"],
+        blacklist=Blacklist.from_config({field: ["blocked-account"]}),
+        discover=True,
+        discovery=lambda: ["auto-mas-new", "auto-mas-allowed"],
+        get=get,
+    )
+    assert [entry["package_name"] for entry in document["plugins"]] == ["auto-mas-allowed"]
+    assert report["blocked"] == ["auto-mas-demo", "auto-mas-new", "manual-adapter"]
+    assert report["skipped"] == []
+
+
+def test_failed_unknown_candidate_does_not_prevent_removing_last_blocked_plugin(catalog, project):
+    document, report = collect(
+        previous=catalog,
+        packages=[],
+        blacklist=Blacklist.from_config({"packages": ["auto-mas-demo"], "pypi_users": ["blocked"]}),
+        discover=True,
+        discovery=lambda: ["auto-mas-new"],
+        get=lambda _: project,
+    )
+    assert document["plugins"] == []
+    assert report["blocked"] == ["auto-mas-demo"]
+    assert report["skipped"] == [("auto-mas-new", "ValueError")]
+
+
+def test_missing_ownership_for_known_package_aborts_collection(catalog, project):
+    with pytest.raises(ValueError, match="catalog incomplete"):
+        collect(
+            previous=catalog,
+            packages=[],
+            blacklist=Blacklist.from_config({"pypi_users": ["blocked"]}),
+            get=lambda _: project,
+        )
+
+
+@pytest.mark.parametrize(
+    "config", [None, [], {"users": []}, {"packages": ["a/b"]}, {"pypi_users": "blocked"}]
+)
+def test_invalid_blacklist_config_is_rejected(config):
+    with pytest.raises(ValueError, match="blacklist"):
+        Blacklist.from_config(config)
 
 
 @pytest.mark.parametrize("failure", ["identity", "revision", "schema", "trigger"])

@@ -32,18 +32,20 @@ jobs:
       - name: 检查后采集
         env:
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
+          AUTOMAS_V3_PUBLIC_URL: ${{ vars.AUTOMAS_V3_PUBLIC_URL }}
           REBUILD: ${{ inputs.operation == 'rebuild' }}
           DISCOVER: ${{ github.event.schedule == '7 0 * * *' || inputs.operation == 'discover' }}
         run: |
           uv run ruff check .
           uv run ruff format --check .
           uv run pytest -q
+          catalog_args=(--v3-output api/v3/plugins.json)
           if [ "$REBUILD" = 'true' ]; then
-            uv run plugin-index --rebuild --discover
+            uv run plugin-index "${catalog_args[@]}" --rebuild --discover
           elif [ "$DISCOVER" = 'true' ]; then
-            uv run plugin-index --discover
+            uv run plugin-index "${catalog_args[@]}" --discover
           else
-            uv run plugin-index
+            uv run plugin-index "${catalog_args[@]}"
           fi
       - name: 保存本轮预览与诊断产物
         if: always() && hashFiles('api/v1/plugins.json') != ''
@@ -52,6 +54,7 @@ jobs:
           name: plugin-catalog
           path: |
             api/v1/plugins.json
+            api/v3/plugins.json
             collect-report.json
           retention-days: 7
       - name: 发布到数据站
@@ -65,6 +68,20 @@ jobs:
           revision=$(jq -r '.source_revision // empty' collect-report.json)
           if [ -n "$revision" ]; then args+=(--replace-revision "$revision"); fi
           uv run plugin-index-publish "${args[@]}" --change-note "GitHub Actions run $GITHUB_RUN_ID"
+      - name: 发布 v3 目录
+        if: inputs.operation != 'preview' && vars.AUTOMAS_V3_PUBLIC_URL != ''
+        env:
+          AUTOMAS_TOKEN: ${{ secrets.AUTOMAS_V3_TOKEN || secrets.AUTOMAS_TOKEN }}
+          AUTOMAS_V2_FILE_ID: ${{ vars.AUTOMAS_FILE_ID }}
+          AUTOMAS_V2_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
+          AUTOMAS_FILE_ID: ${{ vars.AUTOMAS_V3_FILE_ID }}
+          AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_V3_PUBLIC_URL }}
+        run: |
+          if [[ "$AUTOMAS_FILE_ID" == "$AUTOMAS_V2_FILE_ID" || "$AUTOMAS_PUBLIC_URL" == "$AUTOMAS_V2_PUBLIC_URL" ]]; then
+            echo 'v3 must use a separate data-center file'
+            exit 1
+          fi
+          uv run plugin-index-publish --schema-version 3 --source api/v3/plugins.json --change-note "GitHub Actions run $GITHUB_RUN_ID"
       - name: 写入执行结果
         if: always()
         env:

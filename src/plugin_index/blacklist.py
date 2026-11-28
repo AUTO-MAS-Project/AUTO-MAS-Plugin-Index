@@ -9,6 +9,19 @@ from .protocol import PACKAGE_NAME_PATTERN, package_key
 _ACCOUNT_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 
 
+def pypi_organization(payload: dict) -> str | None:
+    """读取 PyPI 负责维护的组织标识。"""
+    ownership = payload.get("ownership")
+    if not isinstance(ownership, dict) or "organization" not in ownership:
+        raise ValueError("PyPI response missing project organization")
+    organization = ownership["organization"]
+    if organization is None:
+        return None
+    if not isinstance(organization, str) or not _ACCOUNT_NAME_PATTERN.fullmatch(organization):
+        raise ValueError("PyPI response has invalid project organization")
+    return organization.lower()
+
+
 @dataclass(frozen=True)
 class Blacklist:
     packages: frozenset[str] = frozenset()
@@ -53,16 +66,8 @@ class Blacklist:
         if not isinstance(ownership, dict):
             raise ValueError("PyPI response missing project ownership")
         if self.pypi_organizations:
-            organization = ownership.get("organization")
-            if "organization" not in ownership or (
-                organization is not None
-                and (
-                    not isinstance(organization, str)
-                    or not _ACCOUNT_NAME_PATTERN.fullmatch(organization)
-                )
-            ):
-                raise ValueError("PyPI response has invalid project organization")
-            if organization is not None and organization.lower() in self.pypi_organizations:
+            organization = pypi_organization(payload)
+            if organization in self.pypi_organizations:
                 return True
         if self.pypi_users:
             roles = ownership.get("roles")

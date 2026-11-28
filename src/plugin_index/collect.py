@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,11 +12,13 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
-from .blacklist import Blacklist
+from .blacklist import Blacklist, pypi_organization
 from .changelog import fetch_markdown, release_notes
 from .http import get_json
+from .icon import fetch_icon
 from .metadata import parse_project
 from .protocol import (
+    ENTRY_FIELDS,
     build_catalog,
     package_key,
     rebuild_inputs,
@@ -83,11 +86,14 @@ def collect(
     get=get_json,
     discovery=discover_packages,
     fetch_notes=fetch_markdown,
+    icon_loader=fetch_icon,
+    schema_version: int = 2,
+    previous_v3: dict | None = None,
     now: datetime | None = None,
 ) -> tuple[dict, dict]:
     """联合数据站已知包与补录包采集；已知读取失败不发布残缺目录，无变化保留原文档时间。"""
     if previous is not None:
-        previous = validate_catalog(previous)
+        previous = validate_catalog(previous, expected_version=2)
     if not isinstance(packages, list) or not all(
         isinstance(name, str) and name.strip() for name in packages
     ):
@@ -129,7 +135,22 @@ def collect(
                 prior["changelog"] if prior and prior["plugin_name"] == draft["plugin_name"] else []
             )
             draft["changelog"] = release_notes(link, payload, history, fetch=fetch_notes)
-            validate_entries([draft])
+            if schema_version == 3:
+                draft.update(icon_png=None, publisher_organization=None)
+                try:
+                    organization = pypi_organization(payload)
+                    if organization is not None and not re.fullmatch(
+                        r"[a-z0-9][a-z0-9-]{0,99}", organization
+                    ):
+                        raise ValueError("unsupported PyPI organization slug")
+                    draft["publisher_organization"] = organization
+                except ValueError as error:
+                    log.warning("Ignoring organization of %s: %s", name, error)
+                try:
+                    draft["icon_png"] = icon_loader(payload, draft)
+                except (OSError, ValueError, RuntimeError, TypeError, NotImplementedError) as error:
+                    log.warning("Ignoring icon of %s: %s", name, type(error).__name__)
+            validate_entries([draft], schema_version=schema_version)
             return _PackageResult(name, draft=draft)
         except HTTPError as error:
             if error.code == 404 and name not in configured:
@@ -150,9 +171,19 @@ def collect(
         raise ValueError(f"catalog incomplete; keep published catalog: {failures}")
     for name, error in failures:
         log.warning("Skipping unknown candidate %s: %s", name, error)
-    document = build_catalog(drafts, previous=previous, now=now)
+    if schema_version == 3:
+        icon_budget = 1024 * 1024
+        for draft in sorted(drafts, key=lambda entry: package_key(entry["package_name"])):
+            if (icon := draft["icon_png"]) is not None:
+                if len(icon) <= icon_budget:
+                    icon_budget -= len(icon)
+                else:
+                    log.warning("Catalog icon budget reached: %s", draft["package_name"])
+                    draft["icon_png"] = None
+    baseline = previous_v3 if schema_version == 3 else previous
+    document = build_catalog(drafts, previous=baseline, now=now, schema_version=schema_version)
     return document, {
-        "changed": previous is None or document["revision"] != previous["revision"],
+        "changed": baseline is None or document["revision"] != baseline["revision"],
         "checked_packages": len(names),
         "plugins": len(drafts),
         "blocked": sorted(blocked),
@@ -167,6 +198,8 @@ def main() -> int:
     parser.add_argument("--packages", type=Path, default=Path("config/packages.json"))
     parser.add_argument("--blacklist", type=Path, default=Path("config/blacklist.json"))
     parser.add_argument("--output", type=Path, default=Path("api/v1/plugins.json"))
+    parser.add_argument("--v3-output", type=Path)
+    parser.add_argument("--v3-public-url", default=os.environ.get("AUTOMAS_V3_PUBLIC_URL", ""))
     parser.add_argument("--report", type=Path, default=Path("collect-report.json"))
     parser.add_argument("--discover", action="store_true")
     parser.add_argument("--rebuild", action="store_true", help="重新采集线上已知包和发现的包")
@@ -175,6 +208,14 @@ def main() -> int:
     try:
         blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
         previous = read_public_catalog(args.public_url)
+        previous_v3 = None
+        if args.v3_output:
+            try:
+                raw_v3 = read_public_catalog(args.v3_public_url)
+                if raw_v3 is not None:
+                    previous_v3 = validate_catalog(raw_v3, expected_version=3)
+            except (OSError, ValueError) as error:
+                log.warning("Could not read previous v3 catalog: %s", type(error).__name__)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
         source_revision = None
         known_packages = ()
@@ -189,9 +230,20 @@ def main() -> int:
             known_packages=known_packages,
             blacklist=blacklist,
             discover=args.rebuild or args.discover or previous is None,
+            schema_version=3 if args.v3_output else 2,
+            previous_v3=previous_v3,
         )
         if source_revision is not None:
             report["source_revision"] = source_revision
+        if args.v3_output:
+            write_document(args.v3_output, document)
+            document = build_catalog(
+                [
+                    {key: value for key, value in entry.items() if key in ENTRY_FIELDS}
+                    for entry in document["plugins"]
+                ],
+                previous=previous,
+            )
         write_document(args.output, document)
         write_document(args.report, report)
     except (OSError, ValueError, TypeError) as error:

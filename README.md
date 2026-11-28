@@ -14,7 +14,8 @@ uv run plugin-index [--public-url <URL>] [--discover]
 
 #### 产物
 
--  `api/v1/plugins.json`：完整目录
+-  `api/v1/plugins.json`：兼容旧客户端的 v2 完整目录。
+-  `api/v3/plugins.json`：工作流同时生成的 v3 目录，含头像及 PyPI 组织标识。
 -  `collect-report.json`：记录检查结果以及被黑名单排除的包。
 - `plugin-catalog`：工作流产物，保留 7 天。
 
@@ -26,7 +27,7 @@ uv run plugin-index [--public-url <URL>] [--discover]
 - PyPI 项目描述（通常来自 README）的开头包含完整的 `auto-mas:i18n` 声明，提供名称、简介和标签的多语言映射。
 - 项目通过黑名单检查。
 
-采集只读取公开元数据。插件打包和声明格式见 [AUTO-MAS 插件发布指南](https://doc.auto-mas.top/developer/plugins/fundamentals/publish.html#自述文件)。
+索引先读取公开元数据。生成 v3 时，它还按 PyPI 提供的 SHA-256 校验目标版本的 wheel，再读取包根的可选 `auto_mas_icon.png`。图标应随 wheel 打包，建议使用正方形 PNG，原图不超过 1024 像素和 256 KiB。索引把大图缩成市场头像。缺图时照常收录。组织标识取自 PyPI 的 `ownership.organization`。插件打包和声明格式见 [AUTO-MAS 插件发布指南](https://doc.auto-mas.top/developer/plugins/fundamentals/publish.html#自述文件)。
 
 ### 收录机制
 
@@ -92,6 +93,8 @@ uv run plugin-index
 - `-h` 或 `--help`：显示命令帮助并退出。
 
 #### 发布插件目录
+
+v3 使用单独的数据站文件。给工作流设置 `AUTOMAS_V3_PUBLIC_URL` 和 `AUTOMAS_V3_FILE_ID`。若现有密钥仅能发布 v2 文件，给 v3 设置 `AUTOMAS_V3_TOKEN`。使用 `--v3-output api/v3/plugins.json` 可本地同时生成两份目录。
 
 先使用目标文件的公开下载地址采集目录，再运行发布命令。发布所需的数据站 Access Key 通过环境变量 `AUTOMAS_TOKEN` 提供。
 

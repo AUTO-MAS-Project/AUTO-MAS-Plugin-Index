@@ -155,7 +155,10 @@ def _matches(public_url: str, expected: dict, get, replace_revision: str | None 
             return False
         if current_revision != expected["revision"]:
             raise PublishError("public catalog changed since rebuild; regenerate before uploading")
-    return validate_catalog(current)["revision"] == expected["revision"]
+    return (
+        validate_catalog(current, expected_version=expected["schema_version"])["revision"]
+        == expected["revision"]
+    )
 
 
 def publish(
@@ -167,6 +170,7 @@ def publish(
     base_url: str = DEFAULT_BASE_URL,
     change_note: str = "AUTO-MAS plugin catalog",
     replace_revision: str | None = None,
+    schema_version: int = 2,
     get=get_json,
     upload=_upload,
     sleep=time.sleep,
@@ -177,7 +181,9 @@ def publish(
         raise PublishError("set the AUTOMAS_TOKEN Actions secret to a data-center Access Key")
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
-    expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
+    expected = validate_catalog(
+        json.loads(content.decode("utf-8-sig")), expected_version=schema_version
+    )
     if _matches(public_url, expected, get, replace_revision):
         return {"state": "unchanged", "public_url": public_url}
 
@@ -246,6 +252,7 @@ def main() -> int:
     parser.add_argument("--file-id", type=int, default=os.environ.get("AUTOMAS_FILE_ID") or None)
     parser.add_argument("--public-url", default=os.environ.get("AUTOMAS_PUBLIC_URL", ""))
     parser.add_argument("--change-note", default="AUTO-MAS plugin catalog")
+    parser.add_argument("--schema-version", type=int, choices=(2, 3), default=2)
     parser.add_argument("--replace-revision", help="仅替换本次全量重建读取的目录")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -262,6 +269,7 @@ def main() -> int:
             base_url=args.base_url,
             change_note=args.change_note,
             replace_revision=args.replace_revision,
+            schema_version=args.schema_version,
         )
     except (OSError, ValueError, TypeError) as exc:
         # Exception text from socket/TLS implementations could contain request

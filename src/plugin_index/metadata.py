@@ -93,7 +93,10 @@ def _view(
         summary = str(meta.get("Summary") or "")
         description = meta.get("Description")
         if not description and isinstance(meta, Message):
-            description = meta.get_payload()
+            description_body = meta.get_payload(decode=True)
+            description = (
+                description_body.decode("utf-8") if isinstance(description_body, bytes) else ""
+            )
         readme = description if isinstance(description, str) else ""
         author = str(meta.get("Author") or meta.get("Author-email") or "")
         license_text = str(meta.get("License-Expression") or meta.get("License") or "")
@@ -176,7 +179,7 @@ def _view(
     }
 
 
-def parse_project(payload: dict) -> tuple[dict, str] | None:
+def parse_project(payload: Message[Any, Any] | dict[str, Any]) -> tuple[dict, str] | None:
     """将公开发行元数据转换为目录 v2 条目，缺少市场声明时跳过候选。"""
     view = _view(payload)
     if view is None or view["display_metadata"] is None:

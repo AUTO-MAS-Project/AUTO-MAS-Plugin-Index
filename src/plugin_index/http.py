@@ -3,9 +3,14 @@
 import json
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from .protocol import MAX_BYTES
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def get_bytes(
@@ -14,15 +19,17 @@ def get_bytes(
     limit: int = MAX_BYTES,
     timeout: int = 30,
     content_type: str | None = None,
+    allow_redirects: bool = True,
 ) -> bytes:
     """读取公开 HTTPS 内容；指定类型时要求响应匹配，只对临时 GET 失败重试。"""
     headers = {"User-Agent": "AUTO-MAS-Plugin-Index/1.0"}
     if content_type is not None:
         headers["Accept"] = content_type
+    open_url = urlopen if allow_redirects else build_opener(_NoRedirect()).open
     for attempt in range(3):
         try:
             request = Request(url, headers=headers)
-            with urlopen(request, timeout=timeout) as response:
+            with open_url(request, timeout=timeout) as response:
                 if (
                     content_type is not None
                     and (actual_type := response.headers.get_content_type()) != content_type

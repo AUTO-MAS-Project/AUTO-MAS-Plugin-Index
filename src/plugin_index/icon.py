@@ -9,6 +9,7 @@ from email import policy
 from email.parser import BytesParser
 from http.client import HTTPException
 from pathlib import PurePosixPath
+from struct import unpack_from
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
 
@@ -24,6 +25,27 @@ _ICON = "auto_mas_icon.png"
 _MAX_SOURCE_BYTES = 256 * 1024
 _MAX_WHEEL_BYTES = 32 * 1024 * 1024
 _MAX_METADATA_BYTES = 1024 * 1024
+
+
+def _check_static_png(raw: bytes) -> None:
+    """Check the canvas dimensions and reject animated chunks before decoding."""
+    if (
+        len(raw) < 33
+        or raw[:16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+        or not all(0 < edge <= 1024 for edge in unpack_from(">II", raw, 16))
+    ):
+        raise ValueError("invalid PNG signature or canvas size")
+    offset = 8
+    while offset + 12 <= len(raw):
+        length, chunk = unpack_from(">I4s", raw, offset)
+        offset += length + 12
+        if offset > len(raw):
+            break
+        if chunk in {b"acTL", b"fcTL", b"fdAT"}:
+            raise ValueError("animated icons are unsupported")
+        if chunk == b"IEND" and length == 0 and offset == len(raw):
+            return
+    raise ValueError("incomplete PNG")
 
 
 def _read_wheel_icon(wheel: bytes, entry: dict) -> str | None:
@@ -63,6 +85,7 @@ def _read_wheel_icon(wheel: bytes, entry: dict) -> str | None:
             raw = stream.read(_MAX_SOURCE_BYTES + 1)
     if len(raw) > _MAX_SOURCE_BYTES:
         raise ValueError("oversized wheel icon")
+    _check_static_png(raw)
     with Image.open(io.BytesIO(raw), formats=("PNG",)) as image:
         if max(image.size) > 1024 or getattr(image, "is_animated", False):
             raise ValueError("oversized or animated wheel icon")

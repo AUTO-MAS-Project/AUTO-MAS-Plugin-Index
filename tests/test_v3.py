@@ -17,9 +17,18 @@ from plugin_index.icon import fetch_icon
 from plugin_index.protocol import ENTRY_FIELDS, build_catalog, validate_catalog
 
 
-def _wheel(project, *, plugin_id="demo_adapter", png=True, corrupt=False):
+def _wheel(project, *, plugin_id="demo_adapter", png=True, corrupt=False, animated=False):
     image = BytesIO()
-    Image.new("RGBA", (256, 256), (10, 20, 30, 255)).save(image, "PNG")
+    frame = Image.new("RGBA", (256, 256), (10, 20, 30, 255))
+    if animated:
+        frame.save(
+            image,
+            "PNG",
+            save_all=True,
+            append_images=[Image.new("RGBA", frame.size, "red")],
+        )
+    else:
+        frame.save(image, "PNG")
     metadata = EmailMessage()
     metadata["Name"] = "auto-mas-demo"
     metadata["Version"] = "0.1.1"
@@ -55,7 +64,7 @@ def _pypi_files(wheel):
 
 
 @pytest.mark.parametrize(
-    "defect", [None, "bad-image", "bad-identity", "truncated-download", "bad-deflate"]
+    "defect", [None, "bad-image", "bad-identity", "truncated-download", "bad-deflate", "animated"]
 )
 def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, defect):
     payload = deepcopy(project)
@@ -64,6 +73,7 @@ def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, de
         plugin_id="other_adapter" if defect == "bad-identity" else "demo_adapter",
         png=defect != "bad-image",
         corrupt=defect == "bad-deflate",
+        animated=defect == "animated",
     )
     payload["ownership"] = {"organization": "AUTO-MAS", "roles": []}
     payload["urls"] = _pypi_files(wheel)

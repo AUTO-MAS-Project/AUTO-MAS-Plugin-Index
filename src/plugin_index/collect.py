@@ -8,6 +8,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -214,7 +215,7 @@ def main() -> int:
                 raw_v3 = read_public_catalog(args.v3_public_url)
                 if raw_v3 is not None:
                     previous_v3 = validate_catalog(raw_v3, expected_version=3)
-            except (OSError, ValueError) as error:
+            except (HTTPException, OSError, ValueError) as error:
                 log.warning("Could not read previous v3 catalog: %s", type(error).__name__)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
         source_revision = None

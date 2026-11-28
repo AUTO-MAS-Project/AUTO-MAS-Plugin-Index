@@ -15,6 +15,7 @@ from .http import get_json
 from .protocol import MAX_BYTES, rebuild_inputs, validate_catalog
 
 DEFAULT_BASE_URL = "https://data.auto-mas.top"
+_V3_DOWNLOAD_PATH = "/api/v1/files/auto-mas/Client/plugins-v3/download"
 log = logging.getLogger(__name__)
 
 
@@ -146,7 +147,7 @@ def _matches(public_url: str, expected: dict, get, replace_revision: str | None 
     try:
         current = get(public_url, timeout=10)
     except HTTPError as error:
-        if error.code == 404 and replace_revision is None:
+        if error.code == 404 and replace_revision is None and expected["schema_version"] == 2:
             return False
         raise
     if replace_revision is not None:
@@ -171,12 +172,22 @@ def publish(
     change_note: str = "AUTO-MAS plugin catalog",
     replace_revision: str | None = None,
     schema_version: int = 2,
+    legacy_file_id: int | None = None,
     get=get_json,
     upload=_upload,
     sleep=time.sleep,
 ) -> dict:
     """公开内容一致时跳过上传，否则只提交一次新版本并核对公开下载内容。"""
     base_url = validate_target(base_url, public_url, file_id)
+    if schema_version == 3:
+        if type(legacy_file_id) is not int or legacy_file_id < 1:
+            raise PublishError("v3 publication requires the existing v2 file ID")
+        if file_id == legacy_file_id:
+            raise PublishError("v3 publication cannot use the v2 file ID")
+        if urlsplit(public_url).path != _V3_DOWNLOAD_PATH:
+            raise PublishError("v3 publication must target the dedicated plugins-v3 download URL")
+        if replace_revision is not None:
+            raise PublishError("v3 publication requires an existing v3 snapshot")
     if not token.strip() or "\r" in token or "\n" in token:
         raise PublishError("set the AUTOMAS_TOKEN Actions secret to a data-center Access Key")
     if len(content) > MAX_BYTES:
@@ -253,6 +264,9 @@ def main() -> int:
     parser.add_argument("--public-url", default=os.environ.get("AUTOMAS_PUBLIC_URL", ""))
     parser.add_argument("--change-note", default="AUTO-MAS plugin catalog")
     parser.add_argument("--schema-version", type=int, choices=(2, 3), default=2)
+    parser.add_argument(
+        "--legacy-file-id", type=int, default=os.environ.get("AUTOMAS_V2_FILE_ID") or None
+    )
     parser.add_argument("--replace-revision", help="仅替换本次全量重建读取的目录")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -270,6 +284,7 @@ def main() -> int:
             change_note=args.change_note,
             replace_revision=args.replace_revision,
             schema_version=args.schema_version,
+            legacy_file_id=args.legacy_file_id,
         )
     except (OSError, ValueError, TypeError) as exc:
         # Exception text from socket/TLS implementations could contain request

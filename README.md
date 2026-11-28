@@ -94,7 +94,7 @@ uv run plugin-index
 
 #### 发布插件目录
 
-v3 使用单独的数据站文件。给工作流设置 `AUTOMAS_V3_PUBLIC_URL` 和 `AUTOMAS_V3_FILE_ID`。若现有密钥仅能发布 v2 文件，给 v3 设置 `AUTOMAS_V3_TOKEN`。使用 `--v3-output api/v3/plugins.json` 可本地同时生成两份目录。
+先在数据站的 `auto-mas/Client` 分类发布一次有效的 `plugins-v3` 目录，再填写 `AUTOMAS_V3_PUBLIC_URL` 和 `AUTOMAS_V3_FILE_ID`。给 `AUTOMAS_V3_TOKEN` 设置一把只允许更新这个文件的 Access Key。发布器在上传前核对 v2 与 v3 使用不同文件 ID，并确认 v3 下载地址已经提供可读取的 v3 目录。使用 `--v3-output api/v3/plugins.json` 可本地同时生成两份目录。
 
 先使用目标文件的公开下载地址采集目录，再运行发布命令。发布所需的数据站 Access Key 通过环境变量 `AUTOMAS_TOKEN` 提供。
 

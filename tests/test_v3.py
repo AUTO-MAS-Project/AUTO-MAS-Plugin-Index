@@ -4,8 +4,10 @@ from base64 import b64decode
 from copy import deepcopy
 from email.message import EmailMessage
 from hashlib import sha256
+from http.client import IncompleteRead
 from io import BytesIO
-from zipfile import ZipFile
+from struct import unpack_from
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from PIL import Image
@@ -15,7 +17,7 @@ from plugin_index.icon import fetch_icon
 from plugin_index.protocol import ENTRY_FIELDS, build_catalog, validate_catalog
 
 
-def _wheel(project, *, plugin_id="demo_adapter", png=True):
+def _wheel(project, *, plugin_id="demo_adapter", png=True, corrupt=False):
     image = BytesIO()
     Image.new("RGBA", (256, 256), (10, 20, 30, 255)).save(image, "PNG")
     metadata = EmailMessage()
@@ -24,12 +26,20 @@ def _wheel(project, *, plugin_id="demo_adapter", png=True):
     metadata["Keywords"] = f"auto-mas-plugin,auto-mas-id:{plugin_id}"
     metadata.set_content(project["info"]["description"], charset="utf-8")
     wheel = BytesIO()
-    with ZipFile(wheel, "w") as archive:
+    with ZipFile(wheel, "w", compression=ZIP_DEFLATED) as archive:
         archive.writestr("auto_mas_demo-0.1.1.dist-info/METADATA", metadata.as_bytes())
         archive.writestr(
             "demo_adapter/auto_mas_icon.png", image.getvalue() if png else b"invalid PNG"
         )
-    return wheel.getvalue()
+    if not corrupt:
+        return wheel.getvalue()
+    raw = bytearray(wheel.getvalue())
+    with ZipFile(wheel) as archive:
+        offset = archive.getinfo("demo_adapter/auto_mas_icon.png").header_offset
+    name_size, extra_size = unpack_from("<HH", raw, offset + 26)
+    # Use a reserved DEFLATE block type to fail only when decoding the member.
+    raw[offset + 30 + name_size + extra_size] = 7
+    return bytes(raw)
 
 
 def _pypi_files(wheel):
@@ -44,13 +54,16 @@ def _pypi_files(wheel):
     ]
 
 
-@pytest.mark.parametrize("defect", [None, "bad-image", "bad-identity"])
+@pytest.mark.parametrize(
+    "defect", [None, "bad-image", "bad-identity", "truncated-download", "bad-deflate"]
+)
 def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, defect):
     payload = deepcopy(project)
     wheel = _wheel(
         payload,
         plugin_id="other_adapter" if defect == "bad-identity" else "demo_adapter",
         png=defect != "bad-image",
+        corrupt=defect == "bad-deflate",
     )
     payload["ownership"] = {"organization": "AUTO-MAS", "roles": []}
     payload["urls"] = _pypi_files(wheel)
@@ -58,6 +71,8 @@ def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, de
     def read_wheel(url, *, limit, timeout, allow_redirects):
         assert url == payload["urls"][0]["url"]
         assert limit > len(wheel) and timeout > 0 and not allow_redirects
+        if defect == "truncated-download":
+            raise IncompleteRead(wheel[:100], len(wheel) - 100)
         return wheel
 
     def icon(source, entry):

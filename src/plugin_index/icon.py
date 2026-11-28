@@ -4,8 +4,10 @@ import base64
 import hashlib
 import io
 import re
+import zlib
 from email import policy
 from email.parser import BytesParser
+from http.client import HTTPException
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 from zipfile import BadZipFile, ZipFile
@@ -110,10 +112,10 @@ def fetch_icon(payload: dict, entry: dict, *, fetch=get_bytes) -> str | None:
         or not re.fullmatch("[a-f0-9]{64}", digest)
     ):
         raise ValueError("invalid PyPI wheel URL or SHA-256")
-    content = fetch(url, limit=_MAX_WHEEL_BYTES, timeout=15, allow_redirects=False)
-    if hashlib.sha256(content).hexdigest() != digest:
-        raise ValueError("PyPI wheel SHA-256 mismatch")
     try:
+        content = fetch(url, limit=_MAX_WHEEL_BYTES, timeout=15, allow_redirects=False)
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError("PyPI wheel SHA-256 mismatch")
         return _read_wheel_icon(content, entry)
-    except (BadZipFile, Image.DecompressionBombError) as error:
-        raise ValueError("invalid wheel or PNG") from error
+    except (HTTPException, EOFError, BadZipFile, zlib.error, Image.DecompressionBombError) as error:
+        raise ValueError("incomplete wheel download or invalid archive or PNG") from error

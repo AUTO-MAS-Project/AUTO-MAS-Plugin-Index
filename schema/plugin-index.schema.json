@@ -2,7 +2,6 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AUTO-MAS Plugin Catalog",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "schema_version",
     "revision",
@@ -11,10 +10,7 @@
   ],
   "properties": {
     "schema_version": {
-      "enum": [
-        2,
-        3
-      ],
+      "const": 2,
       "type": "integer"
     },
     "revision": {
@@ -29,7 +25,6 @@
       "type": "array",
       "items": {
         "type": "object",
-        "additionalProperties": false,
         "required": [
           "package_name",
           "plugin_name",
@@ -121,7 +116,6 @@
             "maxItems": 5,
             "items": {
               "type": "object",
-              "additionalProperties": false,
               "required": [
                 "version",
                 "body"
@@ -155,40 +149,5 @@
         }
       }
     }
-  },
-  "allOf": [
-    {
-      "if": {
-        "properties": {
-          "schema_version": {
-            "const": 3
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "plugins": {
-            "items": {
-              "required": [
-                "icon_png",
-                "publisher_organization"
-              ]
-            }
-          }
-        }
-      },
-      "else": {
-        "properties": {
-          "plugins": {
-            "items": {
-              "properties": {
-                "icon_png": false,
-                "publisher_organization": false
-              }
-            }
-          }
-        }
-      }
-    }
-  ]
+  }
 }

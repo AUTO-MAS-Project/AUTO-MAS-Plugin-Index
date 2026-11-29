@@ -32,24 +32,18 @@ jobs:
       - name: 检查后采集
         env:
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
-          AUTOMAS_V3_PUBLIC_URL: ${{ vars.AUTOMAS_V3_PUBLIC_URL }}
           REBUILD: ${{ inputs.operation == 'rebuild' }}
-          OPERATION: ${{ inputs.operation }}
           DISCOVER: ${{ github.event.schedule == '7 0 * * *' || inputs.operation == 'discover' }}
         run: |
           uv run ruff check .
           uv run ruff format --check .
           uv run pytest -q
-          catalog_args=()
-          if [[ -n "$AUTOMAS_V3_PUBLIC_URL" || "$OPERATION" == 'preview' ]]; then
-            catalog_args+=(--v3-output api/v3/plugins.json)
-          fi
           if [ "$REBUILD" = 'true' ]; then
-            uv run plugin-index "${catalog_args[@]}" --rebuild --discover
+            uv run plugin-index --rebuild --discover
           elif [ "$DISCOVER" = 'true' ]; then
-            uv run plugin-index "${catalog_args[@]}" --discover
+            uv run plugin-index --discover
           else
-            uv run plugin-index "${catalog_args[@]}"
+            uv run plugin-index
           fi
       - name: 保存本轮预览与诊断产物
         if: always() && hashFiles('api/v1/plugins.json') != ''
@@ -58,7 +52,6 @@ jobs:
           name: plugin-catalog
           path: |
             api/v1/plugins.json
-            api/v3/plugins.json
             collect-report.json
           retention-days: 7
       - name: 发布到数据站
@@ -72,15 +65,6 @@ jobs:
           revision=$(jq -r '.source_revision // empty' collect-report.json)
           if [ -n "$revision" ]; then args+=(--replace-revision "$revision"); fi
           uv run plugin-index-publish "${args[@]}" --change-note "GitHub Actions run $GITHUB_RUN_ID"
-      - name: 发布 v3 目录
-        if: inputs.operation != 'preview' && vars.AUTOMAS_V3_PUBLIC_URL != ''
-        env:
-          AUTOMAS_TOKEN: ${{ secrets.AUTOMAS_V3_TOKEN }}
-          AUTOMAS_V2_FILE_ID: ${{ vars.AUTOMAS_FILE_ID }}
-          AUTOMAS_FILE_ID: ${{ vars.AUTOMAS_V3_FILE_ID }}
-          AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_V3_PUBLIC_URL }}
-        run: |
-          uv run plugin-index-publish --schema-version 3 --source api/v3/plugins.json --change-note "GitHub Actions run $GITHUB_RUN_ID"
       - name: 写入执行结果
         if: always()
         env:

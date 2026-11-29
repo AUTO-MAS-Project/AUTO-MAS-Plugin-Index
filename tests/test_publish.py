@@ -1,7 +1,6 @@
 """通过公开读取及上传边界验证不重复发布和失败恢复，不执行真实上传。"""
 
 from copy import deepcopy
-from urllib.error import HTTPError
 
 import pytest
 
@@ -150,33 +149,13 @@ def test_publish_rebuilt_catalog_to_same_file(catalog):
     assert len(uploads) == 1
 
 
-@pytest.mark.parametrize("misconfiguration", ["same-id", "v2-url", "unpublished-v3", "v2-content"])
-def test_v3_publisher_rejects_wrong_or_unverified_target(catalog, misconfiguration):
-    """只有已发布过 v3 的独立路径才能接收新的 v3 版本。"""
-    v3_url = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins-v3/download"
-    v3 = build_catalog(
-        [
-            {**entry, "icon_png": None, "publisher_organization": "auto-mas"}
-            for entry in catalog["plugins"]
-        ],
-        schema_version=3,
-    )
-
-    def read(url, **kwargs):
-        if misconfiguration == "unpublished-v3":
-            raise HTTPError(url, 404, "not found", {}, None)
-        if misconfiguration == "v2-content":
-            return catalog
-        pytest.fail("must validate v2/v3 target configuration before reading")
-
-    with pytest.raises((PublishError, HTTPError, ValueError)):
+def test_publisher_rejects_other_catalog_versions(catalog):
+    """公共下载地址仅接收 v2。"""
+    with pytest.raises(ValueError, match="unsupported catalog schema version"):
         publish(
-            canonical_bytes(v3),
-            file_id=int("0007") if misconfiguration == "same-id" else 8,
-            legacy_file_id=7,
-            public_url=PUBLIC if misconfiguration == "v2-url" else v3_url,
-            token="v3-test-token",
-            schema_version=3,
-            get=read,
-            upload=lambda *args: pytest.fail("must not upload to an unverified target"),
+            canonical_bytes({**catalog, "schema_version": 3}),
+            file_id=7,
+            public_url=PUBLIC,
+            token="test-token",
+            get=lambda *args, **kwargs: pytest.fail("must validate before publication"),
         )

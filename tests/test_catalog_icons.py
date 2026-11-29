@@ -1,4 +1,4 @@
-"""验证真实 wheel 归档和 PyPI 归属进入 v3，旧版目录仍符合 v2 契约。"""
+"""验证单份 v2 目录中的可选头像与 PyPI 归属。"""
 
 from base64 import b64decode
 from copy import deepcopy
@@ -14,7 +14,7 @@ from PIL import Image
 
 from plugin_index.collect import collect
 from plugin_index.icon import fetch_icon
-from plugin_index.protocol import ENTRY_FIELDS, build_catalog, validate_catalog
+from plugin_index.protocol import validate_catalog
 
 
 def _wheel(project, *, plugin_id="demo_adapter", png=True, corrupt=False, animated=False):
@@ -66,7 +66,7 @@ def _pypi_files(wheel):
 @pytest.mark.parametrize(
     "defect", [None, "bad-image", "bad-identity", "truncated-download", "bad-deflate", "animated"]
 )
-def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, defect):
+def test_collect_v2_keeps_metadata_and_processes_optional_wheel_icon(catalog, project, defect):
     payload = deepcopy(project)
     wheel = _wheel(
         payload,
@@ -88,25 +88,18 @@ def test_collect_v3_keeps_metadata_and_processes_optional_wheel_icon(project, de
     def icon(source, entry):
         return fetch_icon(source, entry, fetch=read_wheel)
 
-    v3, _ = collect(
-        previous=None,
+    document, report = collect(
+        previous=catalog,
         packages=["auto-mas-demo"],
         get=lambda _: payload,
         icon_loader=icon,
-        schema_version=3,
     )
-    (entry,) = validate_catalog(v3, expected_version=3)["plugins"]
+    assert report["changed"] and document["schema_version"] == 2
+    (entry,) = validate_catalog(document)["plugins"]
     assert entry["publisher_organization"] == "auto-mas"
     if defect is None:
         with Image.open(BytesIO(b64decode(entry["icon_png"]))) as image:
             assert image.size == (128, 128)
             assert image.getpixel((0, 0)) == (10, 20, 30, 255)
     else:
-        assert entry["icon_png"] is None
-
-    legacy, _ = collect(previous=None, packages=["auto-mas-demo"], get=lambda _: payload)
-    projected = build_catalog([{key: entry[key] for key in ENTRY_FIELDS}])
-    assert projected["plugins"] == legacy["plugins"]
-    assert projected["revision"] == legacy["revision"]
-    with pytest.raises(ValueError, match="unsupported catalog schema version"):
-        validate_catalog(v3, expected_version=2)
+        assert "icon_png" not in entry

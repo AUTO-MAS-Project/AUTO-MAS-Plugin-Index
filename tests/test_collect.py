@@ -89,6 +89,19 @@ def test_wire_contract_and_metadata_only_change(catalog, project):
     assert document["plugins"][0]["version"] == catalog["plugins"][0]["version"]
 
 
+def test_optional_plugin_field_keeps_the_published_catalog_version(catalog):
+    """未知可选字段沿用已发布的 v2，字段新增后条目摘要随之更新。"""
+    (original,) = catalog["plugins"]
+    entry = {**original, "homepage_i18n": {"en": original["homepage"]}}
+    document = build_catalog([entry], previous=catalog)
+
+    assert document["schema_version"] == catalog["schema_version"] == 2
+    assert document["revision"] != catalog["revision"]
+    assert validate_catalog(document)["plugins"] == [entry]
+    schema = json.loads((Path(__file__).parents[1] / "schema/plugin-index.schema.json").read_text())
+    jsonschema.validate(document, schema, format_checker=jsonschema.FormatChecker())
+
+
 def test_data_station_is_the_comparison_source(catalog):
     """每轮从公开地址读取上一版，真实读取失败时不退化为空目录再覆盖数据站。"""
     calls = []

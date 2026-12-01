@@ -75,6 +75,16 @@ def validate_target(base_url: str, public_url: str, file_id: int) -> str:
     return base_url.rstrip("/")
 
 
+def validate_icon_target(base_url: str, public_url: str) -> None:
+    """头像路径由宿主固定从官方数据站读取，发布目录和上传头像必须同站。"""
+    public = urlsplit(public_url)
+    if (
+        base_url not in {DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/"}
+        or f"{public.scheme}://{public.netloc}" != DEFAULT_BASE_URL
+    ):
+        raise PublishError("catalogs with plugin icons must use the official data-center origin")
+
+
 def _upload(
     url: str, token: str, content: bytes, change_note: str, *, icon_key: str | None = None
 ) -> object:
@@ -247,6 +257,8 @@ def publish(
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
     expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
+    if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
+        validate_icon_target(base_url, public_url)
     if _matches(public_url, expected, get, replace_revision):
         return {"state": "unchanged", "public_url": public_url}
 

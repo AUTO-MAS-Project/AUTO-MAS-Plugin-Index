@@ -1,6 +1,7 @@
 """直接读取数据站现有目录，采集 PyPI 元信息并生成需要发布的完整结果。"""
 
 import argparse
+import base64
 import json
 import logging
 import os
@@ -19,14 +20,16 @@ from .http import get_json
 from .icon import fetch_icon
 from .metadata import parse_project
 from .protocol import (
+    MAX_ICON_BYTES,
     build_catalog,
+    content_revision,
     package_key,
     rebuild_inputs,
     validate_catalog,
     validate_entries,
     write_document,
 )
-from .publish import PublishError, publish_icon
+from .publish import DEFAULT_BASE_URL, PublishError, publish_icon, validate_icon_target
 
 PYPI = "https://pypi.org"
 _SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
@@ -58,6 +61,31 @@ def read_public_catalog(public_url: str, *, get=get_json) -> dict | None:
         if error.code == 404:
             return None
         raise
+
+
+def _collection_source(raw: dict) -> tuple[dict, str | None]:
+    """校验现有线上目录的摘要，剥离内嵌头像供采集比较，保留其他元数据。"""
+    plugins = raw.get("plugins")
+    if raw.get("schema_version") != 2 or not isinstance(plugins, list):
+        return raw, None
+    stripped = []
+    for entry in plugins:
+        icon = entry.get("icon_png") if isinstance(entry, dict) else None
+        if (
+            isinstance(icon, str)
+            and icon.startswith("iVBORw0KGgo")
+            and len(icon) <= ((MAX_ICON_BYTES + 2) // 3) * 4
+            and len(decoded := base64.b64decode(icon, validate=True)) <= MAX_ICON_BYTES
+            and decoded.startswith(b"\x89PNG\r\n\x1a\n")
+        ):
+            entry = {key: value for key, value in entry.items() if key != "icon_png"}
+        stripped.append(entry)
+    if stripped == plugins:
+        return raw, None
+    source_revision, _ = rebuild_inputs(raw)
+    entries = validate_entries(stripped)
+    previous = {**raw, "plugins": entries, "revision": content_revision(entries)}
+    return validate_catalog(previous), source_revision
 
 
 def discover_packages() -> list[str]:
@@ -235,20 +263,28 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
+        if args.publish_icons:
+            validate_icon_target(
+                os.environ.get("AUTOMAS_BASE_URL") or DEFAULT_BASE_URL, args.public_url
+            )
         blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
-        source_revision = None
+        inline_revision = None
+        if previous is not None:
+            previous, inline_revision = _collection_source(previous)
+        source_revision = inline_revision
         known_packages = ()
-        if args.rebuild and previous is not None:
+        if args.rebuild and previous is not None and source_revision is None:
             source_revision, old_names = rebuild_inputs(previous)
             try:
                 previous = validate_catalog(previous)
             except ValueError:
                 known_packages = tuple(old_names)
                 previous = None
+        requires_rebuild = inline_revision is not None and not args.rebuild
         icon_publisher = None
-        if args.publish_icons:
+        if args.publish_icons and not requires_rebuild:
             token = os.environ.get("AUTOMAS_ICON_TOKEN") or os.environ.get("AUTOMAS_TOKEN", "")
             if not token.strip() or "\r" in token or "\n" in token:
                 raise PublishError("set AUTOMAS_ICON_TOKEN to a data-center Access Key")
@@ -263,6 +299,9 @@ def main() -> int:
         )
         if source_revision is not None:
             report["source_revision"] = source_revision
+            report["changed"] = document["revision"] != source_revision
+        if requires_rebuild:
+            report["requires_rebuild"] = True
         write_document(args.output, document)
         write_document(args.report, report)
     except (OSError, ValueError, TypeError, PublishError) as error:

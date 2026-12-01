@@ -223,3 +223,22 @@ def test_publisher_rejects_other_catalog_versions(catalog):
             token="test-token",
             get=lambda *args, **kwargs: pytest.fail("must validate before publication"),
         )
+
+
+def test_publish_refuses_icons_on_another_data_center(catalog):
+    [entry] = catalog["plugins"]
+    document = build_catalog(
+        [{**entry, "icon_png": "/api/v1/files/auto-mas/plugin-icons/one/cover?version_no=1"}]
+    )
+    base_url = "https://staging.example"
+    with pytest.raises(PublishError, match="official data-center origin"):
+        publish(
+            canonical_bytes(document),
+            file_id=7,
+            public_url=f"{base_url}/api/v1/files/auto-mas/Client/plugins/download",
+            base_url=base_url,
+            token="test-key",
+            get=lambda *args, **kwargs: pytest.fail(
+                "must reject before contacting the data center"
+            ),
+        )

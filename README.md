@@ -94,7 +94,7 @@ uv run plugin-index
 - `--report <PATH>`：指定采集报告的保存路径，默认为 `collect-report.json`。
 - `--discover`：启用 PyPI 新候选扫描。没有上一版公开目录时会自动启用发现。
 - `--rebuild`：从上一版公开目录的已知包名和新发现候选重建目录。有上一版时，将其内容摘要写入采集报告的 `source_revision`。
-- `--publish-icons`：从 wheel 提取头像并发布到数据站。采集命令验证图片可公开读取后才写入目录。
+- `--publish-icons`：从 wheel 提取头像并发布到官方数据站。该选项要求目录与头像使用同一个官方数据站地址。采集命令验证图片可公开读取后才写入目录。
 - `-h` 或 `--help`：显示命令帮助并退出。
 
 #### 发布插件目录
@@ -152,7 +152,7 @@ uv run pytest -q
 - `AUTOMAS_TOKEN`：填写有权向目标文件发布目录的数据站 Access Key。
 - `AUTOMAS_ICON_TOKEN`：填写有权在 `auto-mas/plugin-icons` 分组创建并自动发布图标的 Access Key。已有目录密钥具备该权限时，可以沿用 `AUTOMAS_TOKEN`。
 
-先在数据站创建可公开下载的 `auto-mas/plugin-icons` 分组。由内嵌头像迁移时，首次运行选择 `rebuild`。
+先在数据站创建可公开下载的 `auto-mas/plugin-icons` 分组。由内嵌头像迁移时，先部署读取相对地址的 dev 宿主，再手动运行一次 `rebuild`。切换前的定时刷新和预览仍能采集原目录并生成预览产物。b1 热更后的宿主允许目录包含扩展字段，可继续读取 v2。
 
 #### 自动运行
 

@@ -224,16 +224,21 @@ def test_explicit_removal_and_nonprefix_registration(catalog, project):
     assert [entry["package_name"] for entry in document["plugins"]] == ["unprefixed-adapter"]
 
 
-@pytest.mark.parametrize("rebuild", [None, "v1", "inline-v2"])
-def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, rebuild):
+@pytest.mark.parametrize("mode", [None, "v1", "inline-rebuild", "inline-refresh", "inline-preview"])
+def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, mode):
     """刷新和重建都过滤已知的被封禁包，省去逐包请求。"""
     public_url = "https://data.auto-mas.top/api/v1/files/a/b/c/download"
-    if rebuild == "v1":
+    rebuild = mode in {"v1", "inline-rebuild"}
+    inline = mode is not None and mode.startswith("inline-")
+    if mode == "v1":
         catalog["schema_version"] = 1
         for entry in catalog["plugins"]:
             del entry["changelog"]
-    elif rebuild == "inline-v2":
-        catalog["plugins"][0]["icon_png"] = "old-base64-data"
+    elif inline:
+        catalog["plugins"][0]["icon_png"] = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8"
+            "AAwMCAO+aXKcAAAAASUVORK5CYII="
+        )
     catalog["revision"] = content_revision(
         catalog["plugins"], schema_version=catalog["schema_version"]
     )
@@ -246,7 +251,7 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
 
     config = tmp_path / "config"
     config.mkdir()
-    packages = [] if rebuild else ["auto-mas-demo"]
+    packages = [] if mode else ["auto-mas-demo"]
     (config / "packages.json").write_text(json.dumps(packages), encoding="utf-8")
     (config / "blacklist.json").write_text('{"packages": ["Auto_Mas.Demo"]}', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
@@ -254,6 +259,10 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
     args = ["plugin-index", "--public-url", public_url]
     if rebuild:
         args.append("--rebuild")
+    if mode == "inline-refresh":
+        args.append("--publish-icons")
+        monkeypatch.delenv("AUTOMAS_ICON_TOKEN", raising=False)
+        monkeypatch.delenv("AUTOMAS_TOKEN", raising=False)
     monkeypatch.setattr("sys.argv", args)
 
     assert main() == 0
@@ -263,9 +272,28 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
     assert document["revision"] != catalog["revision"]
     assert report["blocked"] == ["auto-mas-demo"]
     assert report["checked_packages"] == 0
-    if rebuild:
+    assert report.get("requires_rebuild", False) is (inline and not rebuild)
+    if rebuild or inline:
         assert document["schema_version"] == 2
         assert report["source_revision"] == catalog["revision"]
+
+
+def test_collect_refuses_cross_site_icon_writes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AUTOMAS_BASE_URL", "https://data.auto-mas.top")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "plugin-index",
+            "--public-url",
+            "https://staging.example/api/v1/files/auto-mas/Client/plugins/download",
+            "--publish-icons",
+        ],
+    )
+    assert main() == 1
+    report = json.loads((tmp_path / "collect-report.json").read_text(encoding="utf-8"))
+    assert "official data-center origin" in report["error"]
+    assert not (tmp_path / "api/v1/plugins.json").exists()
 
 
 @pytest.mark.parametrize(

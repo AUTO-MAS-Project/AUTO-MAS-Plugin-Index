@@ -63,6 +63,10 @@ jobs:
           AUTOMAS_FILE_ID: ${{ vars.AUTOMAS_FILE_ID }}
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
         run: |
+          if jq -e '.requires_rebuild == true' collect-report.json >/dev/null; then
+            echo '线上目录仍有内嵌头像。请手动运行 rebuild 切换发布内容。'
+            exit 0
+          fi
           args=()
           revision=$(jq -r '.source_revision // empty' collect-report.json)
           if [ -n "$revision" ]; then args+=(--replace-revision "$revision"); fi

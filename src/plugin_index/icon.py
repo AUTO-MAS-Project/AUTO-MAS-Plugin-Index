@@ -1,6 +1,5 @@
 """从 PyPI 发行 wheel 读取可选头像。"""
 
-import base64
 import hashlib
 import io
 import re
@@ -48,7 +47,7 @@ def _check_static_png(raw: bytes) -> None:
     raise ValueError("incomplete PNG")
 
 
-def _read_wheel_icon(wheel: bytes, entry: dict) -> str | None:
+def _read_wheel_icon(wheel: bytes, entry: dict) -> bytes | None:
     """读取唯一的包根头像并重编码，避免将源文件的附加内容发给客户端。"""
     with ZipFile(io.BytesIO(wheel)) as archive:
         candidates = []
@@ -96,11 +95,11 @@ def _read_wheel_icon(wheel: bytes, entry: dict) -> str | None:
         out = io.BytesIO()
         clean.save(out, format="PNG", optimize=True)
         if len(out.getbuffer()) <= MAX_ICON_BYTES:
-            return base64.b64encode(out.getvalue()).decode("ascii")
+            return out.getvalue()
     raise ValueError("wheel icon could not be reduced to the catalog limit")
 
 
-def fetch_icon(payload: dict, entry: dict, *, fetch=get_bytes) -> str | None:
+def fetch_icon(payload: dict, entry: dict, *, fetch=get_bytes) -> bytes | None:
     """确定性选择目标版本 wheel，校验 PyPI 文件摘要后只读取头像。"""
     candidates = []
     files = payload.get("urls")

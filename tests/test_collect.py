@@ -92,7 +92,11 @@ def test_wire_contract_and_metadata_only_change(catalog, project):
 def test_optional_plugin_field_keeps_the_published_catalog_version(catalog):
     """未知可选字段沿用已发布的 v2，字段新增后条目摘要随之更新。"""
     (original,) = catalog["plugins"]
-    entry = {**original, "homepage_i18n": {"en": original["homepage"]}}
+    entry = {
+        **original,
+        "homepage_i18n": {"en": original["homepage"]},
+        "icon_png": "/api/v1/files/auto-mas/plugin-icons/demo/cover?version_no=1",
+    }
     document = build_catalog([entry], previous=catalog)
 
     assert document["schema_version"] == catalog["schema_version"] == 2
@@ -143,6 +147,68 @@ def test_known_failure_does_not_publish_partial_catalog(catalog, project):
     assert catalog == original
 
 
+def test_report_lists_removed_icons_and_remaining_references(catalog, project):
+    shared = "/api/v1/files/auto-mas/plugin-icons/shared"
+    orphan = "/api/v1/files/auto-mas/plugin-icons/orphan"
+    current_icon = f"{shared}/cover?version_no=2"
+    (demo,) = catalog["plugins"]
+    previous = build_catalog(
+        [
+            {**demo, "icon_png": current_icon},
+            {
+                **demo,
+                "package_name": "auto-mas-blocked",
+                "plugin_name": "blocked_adapter",
+                "icon_png": f"{shared}/cover?version_no=1",
+            },
+            {
+                **demo,
+                "package_name": "auto-mas-gone",
+                "plugin_name": "gone_adapter",
+                "icon_png": f"{orphan}/cover?version_no=1",
+            },
+            {
+                **demo,
+                "package_name": "auto-mas-gone-too",
+                "plugin_name": "gone_too_adapter",
+                "icon_png": f"{orphan}/cover?version_no=1",
+            },
+        ]
+    )
+
+    def get(url):
+        if "/auto-mas-demo/" in url:
+            return project
+        assert "/auto-mas-gone/" in url or "/auto-mas-gone-too/" in url
+        raise HTTPError(url, 404, "removed", {}, None)
+
+    document, report = collect(
+        previous=previous,
+        packages=[],
+        blacklist=Blacklist.from_config({"packages": ["auto-mas-blocked"]}),
+        get=get,
+    )
+
+    assert len(document["plugins"]) == 1
+    assert document["plugins"][0]["icon_png"] == current_icon
+    assert report["catalog_revision"] == document["revision"]
+    assert report["removed_plugin_icons"] == [
+        {
+            "file_path": shared,
+            "removed_plugins": [{"package_name": "auto-mas-blocked", "reason": "blacklisted"}],
+            "referenced_by": ["auto-mas-demo"],
+        },
+        {
+            "file_path": orphan,
+            "removed_plugins": [
+                {"package_name": "auto-mas-gone", "reason": "removed"},
+                {"package_name": "auto-mas-gone-too", "reason": "removed"},
+            ],
+            "referenced_by": [],
+        },
+    ]
+
+
 def test_explicit_removal_and_nonprefix_registration(catalog, project):
     """真实 404 可移除旧包；补录包不必使用命名前缀，仍须通过完整插件声明校验。"""
 
@@ -158,15 +224,24 @@ def test_explicit_removal_and_nonprefix_registration(catalog, project):
     assert [entry["package_name"] for entry in document["plugins"]] == ["unprefixed-adapter"]
 
 
-@pytest.mark.parametrize("rebuild", [False, True])
-def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, rebuild):
+@pytest.mark.parametrize("mode", [None, "v1", "inline-rebuild", "inline-refresh", "inline-preview"])
+def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, mode):
     """刷新和重建都过滤已知的被封禁包，省去逐包请求。"""
     public_url = "https://data.auto-mas.top/api/v1/files/a/b/c/download"
-    if rebuild:
+    rebuild = mode in {"v1", "inline-rebuild"}
+    inline = mode is not None and mode.startswith("inline-")
+    if mode == "v1":
         catalog["schema_version"] = 1
         for entry in catalog["plugins"]:
             del entry["changelog"]
-        catalog["revision"] = content_revision(catalog["plugins"], schema_version=1)
+    elif inline:
+        catalog["plugins"][0]["icon_png"] = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8"
+            "AAwMCAO+aXKcAAAAASUVORK5CYII="
+        )
+    catalog["revision"] = content_revision(
+        catalog["plugins"], schema_version=catalog["schema_version"]
+    )
 
     def open_catalog(request, *, timeout):
         if request.full_url == public_url:
@@ -176,7 +251,7 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
 
     config = tmp_path / "config"
     config.mkdir()
-    packages = [] if rebuild else ["auto-mas-demo"]
+    packages = [] if mode else ["auto-mas-demo"]
     (config / "packages.json").write_text(json.dumps(packages), encoding="utf-8")
     (config / "blacklist.json").write_text('{"packages": ["Auto_Mas.Demo"]}', encoding="utf-8")
     monkeypatch.chdir(tmp_path)
@@ -184,6 +259,10 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
     args = ["plugin-index", "--public-url", public_url]
     if rebuild:
         args.append("--rebuild")
+    if mode == "inline-refresh":
+        args.append("--publish-icons")
+        monkeypatch.delenv("AUTOMAS_ICON_TOKEN", raising=False)
+        monkeypatch.delenv("AUTOMAS_TOKEN", raising=False)
     monkeypatch.setattr("sys.argv", args)
 
     assert main() == 0
@@ -193,9 +272,28 @@ def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, reb
     assert document["revision"] != catalog["revision"]
     assert report["blocked"] == ["auto-mas-demo"]
     assert report["checked_packages"] == 0
-    if rebuild:
+    assert report.get("requires_rebuild", False) is (inline and not rebuild)
+    if rebuild or inline:
         assert document["schema_version"] == 2
         assert report["source_revision"] == catalog["revision"]
+
+
+def test_collect_refuses_cross_site_icon_writes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AUTOMAS_BASE_URL", "https://data.auto-mas.top")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "plugin-index",
+            "--public-url",
+            "https://staging.example/api/v1/files/auto-mas/Client/plugins/download",
+            "--publish-icons",
+        ],
+    )
+    assert main() == 1
+    report = json.loads((tmp_path / "collect-report.json").read_text(encoding="utf-8"))
+    assert "official data-center origin" in report["error"]
+    assert not (tmp_path / "api/v1/plugins.json").exists()
 
 
 @pytest.mark.parametrize(

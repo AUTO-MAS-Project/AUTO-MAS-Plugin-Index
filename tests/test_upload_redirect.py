@@ -8,11 +8,16 @@ from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+import pytest
+
 from plugin_index import publish as publisher
 from plugin_index.protocol import build_catalog, canonical_bytes
 
 
-def test_https_node_redirect_keeps_machine_auth_and_multipart(catalog, tmp_path, monkeypatch):
+@pytest.mark.parametrize("upload_icon", [False, True])
+def test_https_node_redirect_keeps_machine_auth_and_multipart(
+    catalog, tmp_path, monkeypatch, upload_icon
+):
     """入口返回 307 到另一主机时，机器凭据、目录文件和变更说明均须到达实际上传节点。"""
     certificate, key = tmp_path / "server.crt", tmp_path / "server.key"
     subprocess.run(
@@ -42,6 +47,8 @@ def test_https_node_redirect_keeps_machine_auth_and_multipart(catalog, tmp_path,
     live = [build_catalog([])]
     received = []
     token = "redirect-regression-token"
+    icon = b"small PNG fixture bytes"
+    icon_key = "png-placeholder"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -66,8 +73,11 @@ def test_https_node_redirect_keeps_machine_auth_and_multipart(catalog, tmp_path,
                 part.get_param("name", header="content-disposition"): part.get_payload(decode=True)
                 for part in message.iter_parts()
             }
-            live[0] = json.loads(parts["file"])
-            received.append((live[0], parts["change_note"].decode()))
+            if upload_icon:
+                received.append(parts)
+            else:
+                live[0] = json.loads(parts["file"])
+                received.append((live[0], parts["change_note"].decode()))
             response = json.dumps(
                 {
                     "code": 0,
@@ -107,6 +117,21 @@ def test_https_node_redirect_keeps_machine_auth_and_multipart(catalog, tmp_path,
     monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
     origin = f"https://127.0.0.1:{gateway.server_port}"
     try:
+        if upload_icon:
+            publisher._upload(
+                f"{origin}/api/v1/user/files", token, icon, "icon test", icon_key=icon_key
+            )
+            assert received == [
+                {
+                    "file": icon,
+                    "cover": icon,
+                    "change_note": b"icon test",
+                    "project_key": b"auto-mas",
+                    "category_key": b"plugin-icons",
+                    "display_name": icon_key.encode(),
+                }
+            ]
+            return
         result = publisher.publish(
             canonical_bytes(catalog),
             file_id=7,

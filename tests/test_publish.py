@@ -1,13 +1,62 @@
 """通过公开读取及上传边界验证不重复发布和失败恢复，不执行真实上传。"""
 
 from copy import deepcopy
+from hashlib import sha256
+from urllib.error import HTTPError
 
 import pytest
 
 from plugin_index.protocol import build_catalog, canonical_bytes
-from plugin_index.publish import PublishError, publish
+from plugin_index.publish import PublishError, publish, publish_icon
 
 PUBLIC = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download"
+
+
+@pytest.mark.parametrize("upload_status", [None, 409])
+def test_icon_publish_reuses_same_hash_and_keeps_prior_image_on_change(upload_status):
+    content = b"exported PNG bytes"
+    changed = b"changed PNG bytes"
+    prefix = "/api/v1/files/auto-mas/plugin-icons"
+    paths = {
+        body: f"{prefix}/png-{sha256(body).hexdigest()}/cover?version_no=1"
+        for body in (content, changed)
+    }
+    published = {}
+    uploads = []
+
+    def read(url, *, limit, timeout, content_type):
+        assert url.removeprefix("https://data.auto-mas.top") in paths.values()
+        assert content_type == "image/png"
+        if url not in published:
+            raise HTTPError(url, 404, "Not Found", None, None)
+        return published[url]
+
+    def upload(url, token, body, note, *, icon_key):
+        assert url == "https://data.auto-mas.top/api/v1/user/files"
+        assert icon_key == f"png-{sha256(body).hexdigest()}"
+        uploads.append(body)
+        published[f"https://data.auto-mas.top{paths[body]}"] = body
+        if upload_status:
+            raise HTTPError(url, upload_status, "Already exists", None, None)
+
+    for body in (content, content, changed, changed):
+        assert publish_icon(body, token="test-key", get=read, upload=upload) == paths[body]
+    assert uploads == [content, changed]
+    assert published[f"https://data.auto-mas.top{paths[content]}"] == content
+
+
+def test_not_public_icon_does_not_return_a_catalog_path():
+    def read(url, **kwargs):
+        raise HTTPError(url, 404, "Not Found", None, None)
+
+    with pytest.raises(PublishError, match="publicly downloadable"):
+        publish_icon(
+            b"PNG bytes",
+            token="test-key",
+            get=read,
+            upload=lambda *args, **kwargs: {},
+            sleep=lambda _: None,
+        )
 
 
 def response(*, approved=True):
@@ -116,14 +165,29 @@ def test_unreadable_data_station_does_not_start_upload(catalog):
         )
 
 
-def test_publish_rebuilt_catalog_to_same_file(catalog):
-    """原地址从已校验的旧摘要切换到 v2，重复执行识别为已发布。"""
+@pytest.mark.parametrize("source_schema", [1, 2])
+def test_publish_rebuilt_catalog_to_same_file(catalog, source_schema):
+    """原地址从已校验的旧摘要切换到图标引用，重复执行识别为已发布。"""
     from plugin_index.protocol import content_revision, rebuild_inputs
 
     old = deepcopy(catalog)
-    old["schema_version"] = 1
-    del old["plugins"][0]["changelog"]
-    old["revision"] = content_revision(old["plugins"], schema_version=1)
+    old["schema_version"] = source_schema
+    if source_schema == 1:
+        del old["plugins"][0]["changelog"]
+    else:
+        old["plugins"][0]["icon_png"] = (
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8"
+            "AAwMCAO+aXKcAAAAASUVORK5CYII="
+        )
+    old["revision"] = content_revision(old["plugins"], schema_version=source_schema)
+    catalog = build_catalog(
+        [
+            {
+                **catalog["plugins"][0],
+                "icon_png": "/api/v1/files/auto-mas/plugin-icons/png-demo/cover?version_no=1",
+            }
+        ]
+    )
     revision, names = rebuild_inputs(old)
     assert names == [catalog["plugins"][0]["package_name"]]
     live = [old]
@@ -158,4 +222,23 @@ def test_publisher_rejects_other_catalog_versions(catalog):
             public_url=PUBLIC,
             token="test-token",
             get=lambda *args, **kwargs: pytest.fail("must validate before publication"),
+        )
+
+
+def test_publish_refuses_icons_on_another_data_center(catalog):
+    [entry] = catalog["plugins"]
+    document = build_catalog(
+        [{**entry, "icon_png": "/api/v1/files/auto-mas/plugin-icons/one/cover?version_no=1"}]
+    )
+    base_url = "https://staging.example"
+    with pytest.raises(PublishError, match="official data-center origin"):
+        publish(
+            canonical_bytes(document),
+            file_id=7,
+            public_url=f"{base_url}/api/v1/files/auto-mas/Client/plugins/download",
+            base_url=base_url,
+            token="test-key",
+            get=lambda *args, **kwargs: pytest.fail(
+                "must reject before contacting the data center"
+            ),
         )

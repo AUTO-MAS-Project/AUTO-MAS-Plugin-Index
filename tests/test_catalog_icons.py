@@ -1,6 +1,5 @@
 """验证单份 v2 目录中的可选头像与 PyPI 归属。"""
 
-from base64 import b64decode
 from copy import deepcopy
 from email.message import EmailMessage
 from hashlib import sha256
@@ -88,18 +87,28 @@ def test_collect_v2_keeps_metadata_and_processes_optional_wheel_icon(catalog, pr
     def icon(source, entry):
         return fetch_icon(source, entry, fetch=read_wheel)
 
+    path = "/api/v1/files/auto-mas/plugin-icons/demo/cover?version_no=1"
+    uploaded = {}
+
+    def publish(png):
+        uploaded[path] = png
+        return path
+
     document, report = collect(
         previous=catalog,
         packages=["auto-mas-demo"],
         get=lambda _: payload,
         icon_loader=icon,
+        icon_publisher=publish,
     )
     assert report["changed"] and document["schema_version"] == 2
     (entry,) = validate_catalog(document)["plugins"]
     assert entry["publisher_organization"] == "auto-mas"
     if defect is None:
-        with Image.open(BytesIO(b64decode(entry["icon_png"]))) as image:
+        assert entry["icon_png"] == path
+        with Image.open(BytesIO(uploaded[path])) as image:
             assert image.size == (128, 128)
             assert image.getpixel((0, 0)) == (10, 20, 30, 255)
     else:
         assert "icon_png" not in entry
+        assert not uploaded

@@ -15,7 +15,7 @@ uv run plugin-index [--public-url <URL>] [--discover]
 #### 产物
 
 -  `api/v1/plugins.json`：v2 插件目录，包含可选的头像和 PyPI 组织标识。
--  `collect-report.json`：记录检查结果以及被黑名单排除的包。
+-  `collect-report.json`：记录检查结果、黑名单命中和已移除插件的头像。
 - `plugin-catalog`：工作流产物，保留 7 天。
 
 ## 工作机制
@@ -28,7 +28,9 @@ uv run plugin-index [--public-url <URL>] [--discover]
 
 索引先读取公开元数据。它按 PyPI 提供的 SHA-256 校验目标版本的 wheel，再读取包根的可选 `auto_mas_icon.png`。图标应随 wheel 打包，建议使用正方形 PNG，原图不超过 1024 像素和 256 KiB。索引把大图缩成市场头像。头像和发布方都是 v2 的可选字段，缺图时照常收录。组织标识取自 PyPI 的 `ownership.organization`。插件打包和声明格式见 [AUTO-MAS 插件发布指南](https://doc.auto-mas.top/developer/plugins/fundamentals/publish.html#自述文件)。
 
-扩展字段沿用原有下载地址。v5.10.0-beta.1 需要先更新兼容这些字段的后端才能继续从数据站刷新；原版后端会回退到 PyPI。
+`icon_png` 存放数据站封面图的版本化相对地址。相同图片共享一个文件，图片变更后目录会引用新地址。
+
+插件命中黑名单或下架时，数据站保留它的头像文件。`collect-report.json` 的 `removed_plugin_icons` 按资源文件列出数据站路径、移除原因和本轮目录里仍引用该文件任一版本的包名。管理员可用 `catalog_revision` 核对发布结果，并在确认当前线上目录没有引用后手动删除。
 
 ### 收录机制
 
@@ -81,6 +83,7 @@ uv run plugin-index
     [--report <PATH>]
     [--discover]
     [--rebuild]
+    [--publish-icons]
     [-h | --help]
 ```
 
@@ -91,6 +94,7 @@ uv run plugin-index
 - `--report <PATH>`：指定采集报告的保存路径，默认为 `collect-report.json`。
 - `--discover`：启用 PyPI 新候选扫描。没有上一版公开目录时会自动启用发现。
 - `--rebuild`：从上一版公开目录的已知包名和新发现候选重建目录。有上一版时，将其内容摘要写入采集报告的 `source_revision`。
+- `--publish-icons`：从 wheel 提取头像并发布到官方数据站。该选项要求目录与头像使用同一个官方数据站地址。采集命令验证图片可公开读取后才写入目录。
 - `-h` 或 `--help`：显示命令帮助并退出。
 
 #### 发布插件目录
@@ -146,6 +150,9 @@ uv run pytest -q
 **Secrets**
 
 - `AUTOMAS_TOKEN`：填写有权向目标文件发布目录的数据站 Access Key。
+- `AUTOMAS_ICON_TOKEN`：填写有权在 `auto-mas/plugin-icons` 分组创建并自动发布图标的 Access Key。已有目录密钥具备该权限时，可以沿用 `AUTOMAS_TOKEN`。
+
+先在数据站创建可公开下载的 `auto-mas/plugin-icons` 分组。由内嵌头像迁移时，先部署读取相对地址的 dev 宿主，再手动运行一次 `rebuild`。切换前的定时刷新和预览仍能采集原目录并生成预览产物。b1 热更后的宿主允许目录包含扩展字段，可继续读取 v2。
 
 #### 自动运行
 
@@ -155,7 +162,7 @@ uv run pytest -q
 
 在 GitHub Actions 中打开「更新插件目录」，点击 **Run workflow**，选择默认分支和运行模式。未配置 `AUTOMAS_PUBLIC_URL` 时，手动运行只生成预览。
 
-- `preview`：仅采集并生成产物。首次没有公开目录时会自动扫描新候选。
+- `preview`：仅采集并生成产物。首次没有公开目录时会自动扫描新候选。预览沿用当前发布版本的头像地址。
 - `refresh`：刷新已收录和手工补录的插件，并发布变更。
 - `discover`：在刷新基础上扫描新候选，并发布变更。
 - `rebuild`：重新采集已知包和新发现的候选，生成完整目录，并在发布前校验重建时读取的公开目录摘要。

@@ -1,6 +1,7 @@
 """Publish plugins.json as a new version in the AUTO-MAS data center."""
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -11,8 +12,15 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
-from .http import get_json
-from .protocol import MAX_BYTES, rebuild_inputs, validate_catalog
+from .http import get_bytes, get_json
+from .protocol import (
+    ICON_CATEGORY,
+    ICON_PROJECT,
+    MAX_BYTES,
+    MAX_ICON_BYTES,
+    rebuild_inputs,
+    validate_catalog,
+)
 
 DEFAULT_BASE_URL = "https://data.auto-mas.top"
 log = logging.getLogger(__name__)
@@ -67,12 +75,25 @@ def validate_target(base_url: str, public_url: str, file_id: int) -> str:
     return base_url.rstrip("/")
 
 
-def _upload(url: str, token: str, content: bytes, change_note: str) -> object:
+def validate_icon_target(base_url: str, public_url: str) -> None:
+    """头像路径由宿主固定从官方数据站读取，发布目录和上传头像必须同站。"""
+    public = urlsplit(public_url)
+    if (
+        base_url not in {DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/"}
+        or f"{public.scheme}://{public.netloc}" != DEFAULT_BASE_URL
+    ):
+        raise PublishError("catalogs with plugin icons must use the official data-center origin")
+
+
+def _upload(
+    url: str, token: str, content: bytes, change_note: str, *, icon_key: str | None = None
+) -> object:
     """通过 curl 追加数据站版本，凭据经标准输入提供，上传请求不自动重试。"""
     # Use the data center's curl -F upload example. curl handles 307/308
     # redirects and multipart replay; never retry an uncertain upload.
     with tempfile.TemporaryDirectory(prefix="automas-publish-") as directory:
-        source = Path(directory) / "plugins.json"
+        source = Path(directory) / ("icon.png" if icon_key else "plugins.json")
+        media_type = "image/png" if icon_key else "application/json"
         response = Path(directory) / "response.json"
         cookies = Path(directory) / "cookies.txt"
         source.write_bytes(content)
@@ -98,7 +119,7 @@ def _upload(url: str, token: str, content: bytes, change_note: str) -> object:
             "--config",
             "-",
             "--form",
-            f"file=@{source};type=application/json",
+            f"file=@{source};type={media_type}",
             "--form-string",
             f"change_note={change_note}",
             "--cookie",
@@ -111,6 +132,17 @@ def _upload(url: str, token: str, content: bytes, change_note: str) -> object:
             "%{http_code}\n%{url_effective}\n%{num_redirects}",
             url,
         ]
+        if icon_key is not None:
+            command[-1:-1] = [
+                "--form-string",
+                f"project_key={ICON_PROJECT}",
+                "--form-string",
+                f"category_key={ICON_CATEGORY}",
+                "--form-string",
+                f"display_name={icon_key}",
+                "--form",
+                f"cover=@{source};type=image/png",
+            ]
         # Supply Authorization through stdin, keeping the token out of command
         # arguments and logs. The trusted data-center gateway redirects to its
         # data node; retain the machine credential across that HTTPS redirect.
@@ -139,6 +171,53 @@ def _upload(url: str, token: str, content: bytes, change_note: str) -> object:
     if len(raw) > MAX_BYTES:
         raise PublishError("upload response exceeds size limit")
     return json.loads(raw.decode("utf-8-sig"))
+
+
+def publish_icon(
+    content: bytes, *, token: str, get=get_bytes, upload=_upload, sleep=time.sleep
+) -> str:
+    """按已生成 PNG 的内容寻址，确认封面可公开读取后才将路径交给目录。"""
+    if not token.strip() or "\r" in token or "\n" in token:
+        raise PublishError("set AUTOMAS_ICON_TOKEN to a data-center Access Key")
+    key = f"png-{hashlib.sha256(content).hexdigest()}"
+    path = f"/api/v1/files/{ICON_PROJECT}/{ICON_CATEGORY}/{key}/cover?version_no=1"
+
+    def available() -> bool:
+        try:
+            actual = get(
+                DEFAULT_BASE_URL + path, limit=MAX_ICON_BYTES, timeout=10, content_type="image/png"
+            )
+        except HTTPError as error:
+            if error.code == 404:
+                return False
+            raise
+        if actual != content:
+            raise PublishError("public plugin icon does not match the PNG being published")
+        return True
+
+    if available():
+        return path
+    try:
+        upload(
+            f"{DEFAULT_BASE_URL}/api/v1/user/files",
+            token,
+            content,
+            "AUTO-MAS plugin catalog icon",
+            icon_key=key,
+        )
+    except (HTTPError, PublishError) as error:
+        # A lost response or an upload race can still have published this exact key.
+        if isinstance(error, HTTPError) and error.code != 409:
+            raise
+        if available():
+            return path
+        raise
+    for delay in (0, 1, 2):
+        if delay:
+            sleep(delay)
+        if available():
+            return path
+    raise PublishError("plugin icon upload did not become publicly downloadable")
 
 
 def _matches(public_url: str, expected: dict, get, replace_revision: str | None = None) -> bool:
@@ -178,6 +257,8 @@ def publish(
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
     expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
+    if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
+        validate_icon_target(base_url, public_url)
     if _matches(public_url, expected, get, replace_revision):
         return {"state": "unchanged", "public_url": public_url}
 

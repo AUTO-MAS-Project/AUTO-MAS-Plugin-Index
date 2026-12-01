@@ -8,6 +8,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -25,6 +26,7 @@ from .protocol import (
     validate_entries,
     write_document,
 )
+from .publish import PublishError, publish_icon
 
 PYPI = "https://pypi.org"
 _SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
@@ -37,6 +39,7 @@ class _PackageResult:
     draft: dict | None = None
     error: str | None = None
     blocked: bool = False
+    icon: bytes | None = None
 
 
 def read_public_catalog(public_url: str, *, get=get_json) -> dict | None:
@@ -86,6 +89,7 @@ def collect(
     discovery=discover_packages,
     fetch_notes=fetch_markdown,
     icon_loader=fetch_icon,
+    icon_publisher=None,
     now: datetime | None = None,
 ) -> tuple[dict, dict]:
     """联合数据站已知包与补录包采集；已知读取失败不发布残缺目录，无变化保留原文档时间。"""
@@ -140,13 +144,24 @@ def collect(
                     draft["publisher_organization"] = organization
             except ValueError as error:
                 log.warning("Ignoring organization of %s: %s", name, error)
-            try:
-                if (icon := icon_loader(payload, draft)) is not None:
-                    draft["icon_png"] = icon
-            except (OSError, ValueError, RuntimeError, TypeError, NotImplementedError) as error:
-                log.warning("Ignoring icon of %s: %s", name, error)
+            previous_icon = (
+                prior.get("icon_png")
+                if prior is not None
+                and prior["plugin_name"] == draft["plugin_name"]
+                and prior["version"] == draft["version"]
+                else None
+            )
+            icon = None
+            if icon_publisher is not None:
+                try:
+                    icon = icon_loader(payload, draft)
+                    previous_icon = None
+                except (OSError, ValueError, RuntimeError, TypeError) as error:
+                    log.warning("Ignoring icon of %s: %s", name, error)
+            if previous_icon is not None:
+                draft["icon_png"] = previous_icon
             validate_entries([draft])
-            return _PackageResult(name, draft=draft)
+            return _PackageResult(name, draft=draft, icon=icon)
         except HTTPError as error:
             if error.code == 404 and name not in configured:
                 return _PackageResult(name)
@@ -166,14 +181,17 @@ def collect(
         raise ValueError(f"catalog incomplete; keep published catalog: {failures}")
     for name, error in failures:
         log.warning("Skipping unknown candidate %s: %s", name, error)
-    icon_budget = 1024 * 1024
-    for draft in sorted(drafts, key=lambda entry: package_key(entry["package_name"])):
-        if (icon := draft.get("icon_png")) is not None:
-            if len(icon) <= icon_budget:
-                icon_budget -= len(icon)
-            else:
-                log.warning("Catalog icon budget reached: %s", draft["package_name"])
-                del draft["icon_png"]
+    if icon_publisher is not None:
+        icons = {}
+        for result in results:
+            if result.draft is not None and result.icon is not None:
+                icons.setdefault(result.icon, []).append(result.draft)
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            for entries, path in zip(
+                icons.values(), executor.map(icon_publisher, icons), strict=True
+            ):
+                for entry in entries:
+                    entry["icon_png"] = path
     document = build_catalog(drafts, previous=previous, now=now)
     return document, {
         "changed": previous is None or document["revision"] != previous["revision"],
@@ -193,6 +211,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("api/v1/plugins.json"))
     parser.add_argument("--report", type=Path, default=Path("collect-report.json"))
     parser.add_argument("--discover", action="store_true")
+    parser.add_argument("--publish-icons", action="store_true", help="将头像发布到数据站")
     parser.add_argument("--rebuild", action="store_true", help="重新采集线上已知包和发现的包")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
@@ -204,21 +223,30 @@ def main() -> int:
         known_packages = ()
         if args.rebuild and previous is not None:
             source_revision, old_names = rebuild_inputs(previous)
-            if previous["schema_version"] != 2:
+            try:
+                previous = validate_catalog(previous)
+            except ValueError:
                 known_packages = tuple(old_names)
                 previous = None
+        icon_publisher = None
+        if args.publish_icons:
+            token = os.environ.get("AUTOMAS_ICON_TOKEN") or os.environ.get("AUTOMAS_TOKEN", "")
+            if not token.strip() or "\r" in token or "\n" in token:
+                raise PublishError("set AUTOMAS_ICON_TOKEN to a data-center Access Key")
+            icon_publisher = partial(publish_icon, token=token)
         document, report = collect(
             previous=previous,
             packages=packages,
             known_packages=known_packages,
             blacklist=blacklist,
             discover=args.rebuild or args.discover or previous is None,
+            icon_publisher=icon_publisher,
         )
         if source_revision is not None:
             report["source_revision"] = source_revision
         write_document(args.output, document)
         write_document(args.report, report)
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, PublishError) as error:
         write_document(args.report, {"error": str(error), "changed": False})
         log.error("Collection failed: %s", error)
         return 1

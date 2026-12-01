@@ -92,7 +92,11 @@ def test_wire_contract_and_metadata_only_change(catalog, project):
 def test_optional_plugin_field_keeps_the_published_catalog_version(catalog):
     """未知可选字段沿用已发布的 v2，字段新增后条目摘要随之更新。"""
     (original,) = catalog["plugins"]
-    entry = {**original, "homepage_i18n": {"en": original["homepage"]}}
+    entry = {
+        **original,
+        "homepage_i18n": {"en": original["homepage"]},
+        "icon_png": "/api/v1/files/auto-mas/plugin-icons/demo/cover?version_no=1",
+    }
     document = build_catalog([entry], previous=catalog)
 
     assert document["schema_version"] == catalog["schema_version"] == 2
@@ -158,15 +162,19 @@ def test_explicit_removal_and_nonprefix_registration(catalog, project):
     assert [entry["package_name"] for entry in document["plugins"]] == ["unprefixed-adapter"]
 
 
-@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("rebuild", [None, "v1", "inline-v2"])
 def test_cli_reads_default_package_blacklist(catalog, tmp_path, monkeypatch, rebuild):
     """刷新和重建都过滤已知的被封禁包，省去逐包请求。"""
     public_url = "https://data.auto-mas.top/api/v1/files/a/b/c/download"
-    if rebuild:
+    if rebuild == "v1":
         catalog["schema_version"] = 1
         for entry in catalog["plugins"]:
             del entry["changelog"]
-        catalog["revision"] = content_revision(catalog["plugins"], schema_version=1)
+    elif rebuild == "inline-v2":
+        catalog["plugins"][0]["icon_png"] = "old-base64-data"
+    catalog["revision"] = content_revision(
+        catalog["plugins"], schema_version=catalog["schema_version"]
+    )
 
     def open_catalog(request, *, timeout):
         if request.full_url == public_url:

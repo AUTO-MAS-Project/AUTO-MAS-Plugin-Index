@@ -13,15 +13,19 @@ PUBLIC = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/downloa
 
 
 @pytest.mark.parametrize("upload_status", [None, 409])
-def test_icon_publish_reuses_verified_public_content(upload_status):
+def test_icon_publish_reuses_same_hash_and_keeps_prior_image_on_change(upload_status):
     content = b"exported PNG bytes"
-    key = f"png-{sha256(content).hexdigest()}"
-    path = f"/api/v1/files/auto-mas/plugin-icons/{key}/cover?version_no=1"
+    changed = b"changed PNG bytes"
+    prefix = "/api/v1/files/auto-mas/plugin-icons"
+    paths = {
+        body: f"{prefix}/png-{sha256(body).hexdigest()}/cover?version_no=1"
+        for body in (content, changed)
+    }
     published = {}
     uploads = []
 
     def read(url, *, limit, timeout, content_type):
-        assert url == f"https://data.auto-mas.top{path}"
+        assert url.removeprefix("https://data.auto-mas.top") in paths.values()
         assert content_type == "image/png"
         if url not in published:
             raise HTTPError(url, 404, "Not Found", None, None)
@@ -29,15 +33,16 @@ def test_icon_publish_reuses_verified_public_content(upload_status):
 
     def upload(url, token, body, note, *, icon_key):
         assert url == "https://data.auto-mas.top/api/v1/user/files"
-        assert icon_key == key
+        assert icon_key == f"png-{sha256(body).hexdigest()}"
         uploads.append(body)
-        published[f"https://data.auto-mas.top{path}"] = body
+        published[f"https://data.auto-mas.top{paths[body]}"] = body
         if upload_status:
             raise HTTPError(url, upload_status, "Already exists", None, None)
 
-    assert publish_icon(content, token="test-key", get=read, upload=upload) == path
-    assert publish_icon(content, token="test-key", get=read, upload=upload) == path
-    assert uploads == [content]
+    for body in (content, content, changed, changed):
+        assert publish_icon(body, token="test-key", get=read, upload=upload) == paths[body]
+    assert uploads == [content, changed]
+    assert published[f"https://data.auto-mas.top{paths[content]}"] == content
 
 
 def test_not_public_icon_does_not_return_a_catalog_path():

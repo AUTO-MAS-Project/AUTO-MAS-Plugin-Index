@@ -193,12 +193,31 @@ def collect(
                 for entry in entries:
                     entry["icon_png"] = path
     document = build_catalog(drafts, previous=previous, now=now)
+    current_entries = {package_key(entry["package_name"]): entry for entry in document["plugins"]}
+    removed_icons: dict[str, list[dict[str, str]]] = {}
+    for name in sorted(prior_entries.keys() - current_entries.keys()):
+        if (icon := prior_entries[name].get("icon_png")) is not None:
+            file_path = icon.split("/cover?", 1)[0]
+            removed_icons.setdefault(file_path, []).append(
+                {"package_name": name, "reason": "blacklisted" if name in blocked else "removed"}
+            )
+    referenced_by: dict[str, list[str]] = {path: [] for path in removed_icons}
+    for name, entry in current_entries.items():
+        if (icon := entry.get("icon_png")) is not None:
+            file_path = icon.split("/cover?", 1)[0]
+            if file_path in referenced_by:
+                referenced_by[file_path].append(name)
     return document, {
         "changed": previous is None or document["revision"] != previous["revision"],
         "checked_packages": len(names),
         "plugins": len(drafts),
         "blocked": sorted(blocked),
         "skipped": failures,
+        "catalog_revision": document["revision"],
+        "removed_plugin_icons": [
+            {"file_path": path, "removed_plugins": plugins, "referenced_by": referenced_by[path]}
+            for path, plugins in removed_icons.items()
+        ],
     }
 
 

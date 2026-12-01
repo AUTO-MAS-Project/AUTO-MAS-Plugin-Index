@@ -147,6 +147,68 @@ def test_known_failure_does_not_publish_partial_catalog(catalog, project):
     assert catalog == original
 
 
+def test_report_lists_removed_icons_and_remaining_references(catalog, project):
+    shared = "/api/v1/files/auto-mas/plugin-icons/shared"
+    orphan = "/api/v1/files/auto-mas/plugin-icons/orphan"
+    current_icon = f"{shared}/cover?version_no=2"
+    (demo,) = catalog["plugins"]
+    previous = build_catalog(
+        [
+            {**demo, "icon_png": current_icon},
+            {
+                **demo,
+                "package_name": "auto-mas-blocked",
+                "plugin_name": "blocked_adapter",
+                "icon_png": f"{shared}/cover?version_no=1",
+            },
+            {
+                **demo,
+                "package_name": "auto-mas-gone",
+                "plugin_name": "gone_adapter",
+                "icon_png": f"{orphan}/cover?version_no=1",
+            },
+            {
+                **demo,
+                "package_name": "auto-mas-gone-too",
+                "plugin_name": "gone_too_adapter",
+                "icon_png": f"{orphan}/cover?version_no=1",
+            },
+        ]
+    )
+
+    def get(url):
+        if "/auto-mas-demo/" in url:
+            return project
+        assert "/auto-mas-gone/" in url or "/auto-mas-gone-too/" in url
+        raise HTTPError(url, 404, "removed", {}, None)
+
+    document, report = collect(
+        previous=previous,
+        packages=[],
+        blacklist=Blacklist.from_config({"packages": ["auto-mas-blocked"]}),
+        get=get,
+    )
+
+    assert len(document["plugins"]) == 1
+    assert document["plugins"][0]["icon_png"] == current_icon
+    assert report["catalog_revision"] == document["revision"]
+    assert report["removed_plugin_icons"] == [
+        {
+            "file_path": shared,
+            "removed_plugins": [{"package_name": "auto-mas-blocked", "reason": "blacklisted"}],
+            "referenced_by": ["auto-mas-demo"],
+        },
+        {
+            "file_path": orphan,
+            "removed_plugins": [
+                {"package_name": "auto-mas-gone", "reason": "removed"},
+                {"package_name": "auto-mas-gone-too", "reason": "removed"},
+            ],
+            "referenced_by": [],
+        },
+    ]
+
+
 def test_explicit_removal_and_nonprefix_registration(catalog, project):
     """真实 404 可移除旧包；补录包不必使用命名前缀，仍须通过完整插件声明校验。"""
 

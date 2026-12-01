@@ -15,7 +15,7 @@ uv run plugin-index [--public-url <URL>] [--discover]
 #### 产物
 
 -  `api/v1/plugins.json`：v2 插件目录，包含可选的头像和 PyPI 组织标识。
--  `collect-report.json`：记录检查结果以及被黑名单排除的包。
+-  `collect-report.json`：记录检查结果、黑名单命中和已移除插件的头像。
 - `plugin-catalog`：工作流产物，保留 7 天。
 
 ## 工作机制
@@ -29,6 +29,8 @@ uv run plugin-index [--public-url <URL>] [--discover]
 索引先读取公开元数据。它按 PyPI 提供的 SHA-256 校验目标版本的 wheel，再读取包根的可选 `auto_mas_icon.png`。图标应随 wheel 打包，建议使用正方形 PNG，原图不超过 1024 像素和 256 KiB。索引把大图缩成市场头像。头像和发布方都是 v2 的可选字段，缺图时照常收录。组织标识取自 PyPI 的 `ownership.organization`。插件打包和声明格式见 [AUTO-MAS 插件发布指南](https://doc.auto-mas.top/developer/plugins/fundamentals/publish.html#自述文件)。
 
 `icon_png` 存放数据站封面图的版本化相对地址。相同图片共享一个文件，图片变更后目录会引用新地址。
+
+插件命中黑名单或下架时，数据站保留它的头像文件。`collect-report.json` 的 `removed_plugin_icons` 按资源文件列出数据站路径、移除原因和本轮目录里仍引用该文件任一版本的包名。管理员可用 `catalog_revision` 核对发布结果，并在确认当前线上目录没有引用后手动删除。
 
 ### 收录机制
 

@@ -16,6 +16,12 @@ from urllib.parse import quote, urlsplit
 
 from .blacklist import Blacklist, pypi_organization
 from .changelog import fetch_markdown, release_notes
+from .compliance import (
+    CompliancePolicy,
+    PackageComplianceResult,
+    build_evidence_document,
+    evaluate_package,
+)
 from .http import get_json
 from .icon import fetch_icon
 from .metadata import parse_project
@@ -42,7 +48,9 @@ class _PackageResult:
     draft: dict | None = None
     error: str | None = None
     blocked: bool = False
+    compliance_rejected: bool = False
     icon: bytes | None = None
+    compliance: PackageComplianceResult | None = None
 
 
 def read_public_catalog(public_url: str, *, get=get_json) -> dict | None:
@@ -118,6 +126,9 @@ def collect(
     fetch_notes=fetch_markdown,
     icon_loader=fetch_icon,
     icon_publisher=None,
+    compliance_policy: CompliancePolicy | None = None,
+    compliance_evaluator=None,
+    evidence_out: dict | None = None,
     now: datetime | None = None,
 ) -> tuple[dict, dict]:
     """联合数据站已知包与补录包采集；已知读取失败不发布残缺目录，无变化保留原文档时间。"""
@@ -189,7 +200,27 @@ def collect(
             if previous_icon is not None:
                 draft["icon_png"] = previous_icon
             validate_entries([draft])
-            return _PackageResult(name, draft=draft, icon=icon)
+            compliance_result = None
+            if (
+                compliance_policy is not None
+                and compliance_policy.mode != "off"
+                and compliance_evaluator is not None
+            ):
+                compliance_result = compliance_evaluator(payload, draft)
+                if compliance_policy.mode == "enforce":
+                    if compliance_result.status == "error":
+                        return _PackageResult(
+                            name,
+                            error=f"compliance:{compliance_result.error or 'tool_error'}",
+                            compliance=compliance_result,
+                        )
+                    if compliance_result.blocked:
+                        return _PackageResult(
+                            name,
+                            compliance_rejected=True,
+                            compliance=compliance_result,
+                        )
+            return _PackageResult(name, draft=draft, icon=icon, compliance=compliance_result)
         except HTTPError as error:
             if error.code == 404 and name not in configured:
                 return _PackageResult(name)
@@ -200,11 +231,13 @@ def collect(
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(read, sorted(names)))
     blocked.update(result.name for result in results if result.blocked)
+    compliance_rejected = {result.name for result in results if result.compliance_rejected}
     failures = [(result.name, result.error) for result in results if result.error]
     drafts = [result.draft for result in results if result.draft is not None]
-    # 已知插件被封禁时，允许目录合法变空，未知候选失败不妨碍下架。
+    # 已知插件被封禁或合规拒收时，允许目录合法变空，未知候选失败不妨碍下架。
     if failures and (
-        any(name in required for name, _ in failures) or (not drafts and not (known & blocked))
+        any(name in required for name, _ in failures)
+        or (not drafts and not (known & (blocked | compliance_rejected)))
     ):
         raise ValueError(f"catalog incomplete; keep published catalog: {failures}")
     for name, error in failures:
@@ -226,16 +259,21 @@ def collect(
     for name in sorted(prior_entries.keys() - current_entries.keys()):
         if (icon := prior_entries[name].get("icon_png")) is not None:
             file_path = icon.split("/cover?", 1)[0]
-            removed_icons.setdefault(file_path, []).append(
-                {"package_name": name, "reason": "blacklisted" if name in blocked else "removed"}
+            reason = (
+                "blacklisted"
+                if name in blocked
+                else "compliance_rejected"
+                if name in compliance_rejected
+                else "removed"
             )
+            removed_icons.setdefault(file_path, []).append({"package_name": name, "reason": reason})
     referenced_by: dict[str, list[str]] = {path: [] for path in removed_icons}
     for name, entry in current_entries.items():
         if (icon := entry.get("icon_png")) is not None:
             file_path = icon.split("/cover?", 1)[0]
             if file_path in referenced_by:
                 referenced_by[file_path].append(name)
-    return document, {
+    report: dict = {
         "changed": previous is None or document["revision"] != previous["revision"],
         "checked_packages": len(names),
         "plugins": len(drafts),
@@ -247,6 +285,27 @@ def collect(
             for path, plugins in removed_icons.items()
         ],
     }
+    if compliance_policy is not None and compliance_policy.mode != "off":
+        compliance_results = [
+            result.compliance for result in results if result.compliance is not None
+        ]
+        evidence = build_evidence_document(
+            compliance_policy,
+            compliance_results,
+            catalog_revision=document["revision"],
+            generated_at=now,
+        )
+        if evidence_out is not None:
+            evidence_out.clear()
+            evidence_out.update(evidence)
+        report["compliance"] = {
+            **evidence["summary"],
+            "mode": compliance_policy.mode,
+            "enforcement": compliance_policy.enforcement,
+            "host_commit": compliance_policy.host_commit,
+        }
+        report["compliance_rejected"] = sorted(compliance_rejected)
+    return document, report
 
 
 def main() -> int:
@@ -260,6 +319,36 @@ def main() -> int:
     parser.add_argument("--discover", action="store_true")
     parser.add_argument("--publish-icons", action="store_true", help="将头像发布到数据站")
     parser.add_argument("--rebuild", action="store_true", help="重新采集线上已知包和发现的包")
+    parser.add_argument(
+        "--compliance-config",
+        type=Path,
+        default=Path("config/compliance.json"),
+        help="市场合规复跑配置文件（固定宿主提交、官方来源清单与显式摘要白名单）",
+    )
+    parser.add_argument(
+        "--compliance-mode",
+        choices=("off", "report", "enforce"),
+        default=None,
+        help="覆盖配置中的市场合规执行模式（off / report / enforce）",
+    )
+    parser.add_argument(
+        "--host-repo",
+        type=Path,
+        default=None,
+        help="已检出到固定 host_commit 的 AUTO-MAS 主仓路径",
+    )
+    parser.add_argument(
+        "--host-python",
+        type=Path,
+        default=None,
+        help="用于执行主仓 plugin_compliance_check.py 的 Python 解释器路径",
+    )
+    parser.add_argument(
+        "--compliance-output",
+        type=Path,
+        default=Path("compliance-evidence.json"),
+        help="市场合规复跑证据输出路径",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
@@ -268,6 +357,29 @@ def main() -> int:
                 os.environ.get("AUTOMAS_BASE_URL") or DEFAULT_BASE_URL, args.public_url
             )
         blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
+        compliance_policy: CompliancePolicy | None = None
+        compliance_evaluator = None
+        if args.compliance_config.is_file():
+            compliance_policy = CompliancePolicy.from_config(
+                json.loads(args.compliance_config.read_text(encoding="utf-8"))
+            )
+            if args.compliance_mode is not None:
+                compliance_policy = compliance_policy.with_mode(args.compliance_mode)
+        elif args.compliance_mode and args.compliance_mode != "off":
+            raise ValueError(f"compliance config not found: {args.compliance_config}")
+        if compliance_policy is not None and compliance_policy.mode != "off":
+            if args.host_repo is None:
+                if args.compliance_mode in {"report", "enforce"}:
+                    raise ValueError("--host-repo is required when compliance mode is active")
+                log.info("Skipping compliance check because --host-repo was not provided")
+                compliance_policy = None
+            else:
+                compliance_evaluator = partial(
+                    evaluate_package,
+                    policy=compliance_policy,
+                    host_repo=args.host_repo,
+                    host_python=args.host_python,
+                )
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
         inline_revision = None
@@ -289,6 +401,7 @@ def main() -> int:
             if not token.strip() or "\r" in token or "\n" in token:
                 raise PublishError("set AUTOMAS_ICON_TOKEN to a data-center Access Key")
             icon_publisher = partial(publish_icon, token=token)
+        evidence_doc: dict = {}
         document, report = collect(
             previous=previous,
             packages=packages,
@@ -296,6 +409,9 @@ def main() -> int:
             blacklist=blacklist,
             discover=args.rebuild or args.discover or previous is None,
             icon_publisher=icon_publisher,
+            compliance_policy=compliance_policy,
+            compliance_evaluator=compliance_evaluator,
+            evidence_out=evidence_doc,
         )
         if source_revision is not None:
             report["source_revision"] = source_revision
@@ -304,6 +420,8 @@ def main() -> int:
             report["requires_rebuild"] = True
         write_document(args.output, document)
         write_document(args.report, report)
+        if evidence_doc:
+            write_document(args.compliance_output, evidence_doc)
     except (OSError, ValueError, TypeError, PublishError) as error:
         write_document(args.report, {"error": str(error), "changed": False})
         log.error("Collection failed: %s", error)

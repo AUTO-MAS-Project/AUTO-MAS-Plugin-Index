@@ -10,6 +10,11 @@ on:
         type: choice
         default: refresh
         options: [refresh, discover, preview, rebuild]
+      compliance_mode:
+        description: 市场合规复跑模式（config 沿用 config/compliance.json）
+        type: choice
+        default: config
+        options: [config, report, enforce, off]
 permissions:
   contents: read
 concurrency:
@@ -27,13 +32,40 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
-      - run: python -m pip install uv==0.12.1
+      - run: python -m pip install uv==0.12.3
       - run: uv sync --locked
       - name: 检查
         run: |
           uv run ruff check .
           uv run ruff format --check .
           uv run pytest -q
+      - name: 读取市场合规配置
+        id: compliance
+        env:
+          INPUT_MODE: ${{ inputs.compliance_mode || 'config' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          cfg = json.loads(Path("config/compliance.json").read_text(encoding="utf-8"))
+          override = os.environ["INPUT_MODE"]
+          mode = cfg.get("mode", "report") if override == "config" else override
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"host_repository={cfg['host_repository']}\n")
+              fh.write(f"host_commit={cfg['host_commit']}\n")
+              fh.write(f"mode={mode}\n")
+          PY
+      - name: 检出固定提交的宿主合规检查器
+        if: steps.compliance.outputs.mode != 'off'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ steps.compliance.outputs.host_repository }}
+          ref: ${{ steps.compliance.outputs.host_commit }}
+          path: .compliance-host
+          persist-credentials: false
+      - name: 准备宿主合规检查环境
+        if: steps.compliance.outputs.mode != 'off'
+        run: uv sync --locked --project .compliance-host
       - name: 采集插件目录
         env:
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
@@ -41,11 +73,22 @@ jobs:
           DISCOVER: ${{ github.event.schedule == '7 0 * * *' || inputs.operation == 'discover' }}
           PUBLISH: ${{ inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '' }}
           AUTOMAS_ICON_TOKEN: ${{ (inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '') && (secrets.AUTOMAS_ICON_TOKEN || secrets.AUTOMAS_TOKEN) || '' }}
+          COMPLIANCE_MODE: ${{ steps.compliance.outputs.mode }}
         run: |
           args=()
           if [ "$PUBLISH" = 'true' ]; then args+=(--publish-icons); fi
           if [ "$REBUILD" = 'true' ]; then args+=(--rebuild); fi
           if [ "$DISCOVER" = 'true' ]; then args+=(--discover); fi
+          if [ "$COMPLIANCE_MODE" != 'off' ]; then
+            args+=(
+              --compliance-mode "$COMPLIANCE_MODE"
+              --host-repo .compliance-host
+              --host-python .compliance-host/.venv/bin/python
+              --compliance-output compliance-evidence.json
+            )
+          else
+            args+=(--compliance-mode off)
+          fi
           uv run plugin-index "${args[@]}"
       - name: 保存本轮预览与诊断产物
         if: always() && hashFiles('api/v1/plugins.json') != ''
@@ -55,6 +98,7 @@ jobs:
           path: |
             api/v1/plugins.json
             collect-report.json
+            compliance-evidence.json
           retention-days: 7
       - name: 发布到数据站
         if: inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != ''

@@ -1,0 +1,497 @@
+"""市场侧按固定宿主规则与实际 wheel SHA-256 独立复跑并签发合规证据。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from http.client import HTTPException
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from packaging.utils import parse_wheel_filename
+from packaging.version import Version
+
+from .http import get_bytes
+from .protocol import package_key
+
+ComplianceMode = Literal["off", "report", "enforce"]
+EnforcementMode = Literal["shadow", "enforce-new", "enforce-strict"]
+CandidateOrigin = Literal["official", "community"]
+
+_MAX_WHEEL_BYTES = 32 * 1024 * 1024
+_HOST_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_VALID_MODES = frozenset({"off", "report", "enforce"})
+_VALID_ENFORCEMENTS = frozenset({"shadow", "enforce-new", "enforce-strict"})
+
+
+@dataclass(frozen=True)
+class AllowArtifact:
+    """维护者按实际 wheel SHA-256 显式豁免的制品记录。"""
+
+    sha256: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class CompliancePolicy:
+    """市场侧合规复跑配置（固定规则提交、官方来源清单与显式摘要白名单）。"""
+
+    host_repository: str
+    host_commit: str
+    mode: ComplianceMode = "report"
+    enforcement: EnforcementMode = "enforce-new"
+    release_mode: bool = False
+    official_organizations: frozenset[str] = frozenset({"auto-mas"})
+    official_packages: frozenset[str] = frozenset()
+    allow_artifacts: tuple[AllowArtifact, ...] = ()
+
+    @classmethod
+    def from_config(cls, raw: object) -> CompliancePolicy:
+        if not isinstance(raw, dict):
+            raise ValueError("compliance config must be a JSON object")
+        repo = raw.get("host_repository")
+        commit = raw.get("host_commit")
+        mode = raw.get("mode", "report")
+        enforcement = raw.get("enforcement", "enforce-new")
+        release_mode = raw.get("release_mode", False)
+        if not isinstance(repo, str) or not _REPO_RE.fullmatch(repo):
+            raise ValueError("compliance host_repository must be owner/repo")
+        if not isinstance(commit, str) or not _HOST_COMMIT_RE.fullmatch(commit):
+            raise ValueError("compliance host_commit must be a 40-char lowercase hex SHA")
+        if mode not in _VALID_MODES:
+            raise ValueError("compliance mode must be off, report, or enforce")
+        if enforcement not in _VALID_ENFORCEMENTS:
+            raise ValueError(
+                "compliance enforcement must be shadow, enforce-new, or enforce-strict"
+            )
+        if type(release_mode) is not bool:
+            raise ValueError("compliance release_mode must be a boolean")
+
+        raw_orgs = raw.get("official_organizations", [])
+        raw_pkgs = raw.get("official_packages", [])
+        raw_allows = raw.get("allow_artifacts", [])
+        if not isinstance(raw_orgs, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_orgs
+        ):
+            raise ValueError("official_organizations must be a list of nonempty strings")
+        if not isinstance(raw_pkgs, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_pkgs
+        ):
+            raise ValueError("official_packages must be a list of nonempty strings")
+        if not isinstance(raw_allows, list):
+            raise ValueError("allow_artifacts must be a list")
+
+        allow_list: list[AllowArtifact] = []
+        for item in raw_allows:
+            if not isinstance(item, dict):
+                raise ValueError("each allow_artifacts entry must be an object")
+            digest = item.get("sha256")
+            reason = item.get("reason")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.lower()):
+                raise ValueError("allow_artifacts sha256 must be a 64-char hex digest")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError("allow_artifacts reason must be a nonempty string")
+            allow_list.append(AllowArtifact(sha256=digest.lower(), reason=reason.strip()))
+
+        return cls(
+            host_repository=repo,
+            host_commit=commit,
+            mode=mode,
+            enforcement=enforcement,
+            release_mode=release_mode,
+            official_organizations=frozenset(item.strip().lower() for item in raw_orgs),
+            official_packages=frozenset(package_key(item.strip()) for item in raw_pkgs),
+            allow_artifacts=tuple(allow_list),
+        )
+
+    def with_mode(self, mode: ComplianceMode) -> CompliancePolicy:
+        if mode not in _VALID_MODES:
+            raise ValueError("compliance mode must be off, report, or enforce")
+        return CompliancePolicy(
+            host_repository=self.host_repository,
+            host_commit=self.host_commit,
+            mode=mode,
+            enforcement=self.enforcement,
+            release_mode=self.release_mode,
+            official_organizations=self.official_organizations,
+            official_packages=self.official_packages,
+            allow_artifacts=self.allow_artifacts,
+        )
+
+
+@dataclass(frozen=True)
+class WheelSpec:
+    """PyPI 公开元数据中的单个目标版本 wheel 条目。"""
+
+    filename: str
+    url: str
+    sha256: str
+
+
+@dataclass(frozen=True)
+class VerifiedWheel:
+    """已下载并校验完 SHA-256 的本地 wheel 文件。"""
+
+    filename: str
+    sha256: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class PackageComplianceResult:
+    """单个插件在市场侧的合规复跑结论。"""
+
+    package_name: str
+    plugin_name: str
+    version: str
+    candidate_origin: CandidateOrigin
+    status: Literal["pass", "fail", "error"]
+    blocked: bool
+    tool_error: bool
+    wheels: tuple[dict[str, str], ...]
+    allowlisted_artifacts: tuple[dict[str, str], ...]
+    blocking_rules: tuple[str, ...]
+    findings_count: int
+    findings: tuple[dict, ...]
+    error: str | None = None
+
+    def to_evidence_entry(self) -> dict:
+        entry: dict = {
+            "plugin_name": self.plugin_name,
+            "version": self.version,
+            "candidate_origin": self.candidate_origin,
+            "status": self.status,
+            "blocked": self.blocked,
+            "tool_error": self.tool_error,
+            "wheels": list(self.wheels),
+            "allowlisted_artifacts": list(self.allowlisted_artifacts),
+            "findings_count": self.findings_count,
+            "blocking_rules": list(self.blocking_rules),
+            "findings": list(self.findings),
+        }
+        if self.error is not None:
+            entry["error"] = self.error
+        return entry
+
+
+def resolve_candidate_origin(policy: CompliancePolicy, entry: dict) -> CandidateOrigin:
+    """按 PyPI 组织归属或维护者显式官方包表区分官方与社区来源。"""
+    org = entry.get("publisher_organization")
+    if isinstance(org, str) and org.strip().lower() in policy.official_organizations:
+        return "official"
+    if package_key(entry["package_name"]) in policy.official_packages:
+        return "official"
+    return "community"
+
+
+def select_target_wheels(payload: dict, entry: dict) -> list[WheelSpec]:
+    """筛选目标版本全部未撤回的 bdist_wheel，并严格校验 PyPI 下载域与 SHA-256。"""
+    files = payload.get("urls")
+    if not isinstance(files, list):
+        return []
+    target_pkg = package_key(entry["package_name"])
+    target_ver = Version(entry["version"])
+    selected: list[WheelSpec] = []
+    seen_names: set[str] = set()
+    for item in files:
+        if not isinstance(item, dict) or item.get("packagetype") != "bdist_wheel":
+            continue
+        if item.get("yanked") or not isinstance(filename := item.get("filename"), str):
+            continue
+        if "/" in filename or "\\" in filename or filename in seen_names:
+            continue
+        try:
+            name, version, _, _ = parse_wheel_filename(filename)
+        except ValueError:
+            continue
+        if name != target_pkg or version != target_ver:
+            continue
+        url = item.get("url")
+        digests = item.get("digests")
+        digest = digests.get("sha256") if isinstance(digests, dict) else None
+        if not isinstance(url, str) or not isinstance(digest, str):
+            raise ValueError(f"missing wheel URL or SHA-256 for {filename}")
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc != "files.pythonhosted.org"
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path.startswith("/packages/")
+            or not _SHA256_RE.fullmatch(digest)
+        ):
+            raise ValueError(f"invalid PyPI wheel URL or SHA-256 for {filename}")
+        seen_names.add(filename)
+        selected.append(WheelSpec(filename=filename, url=url, sha256=digest))
+    return sorted(selected, key=lambda spec: spec.filename)
+
+
+def download_verified_wheels(
+    wheels: list[WheelSpec],
+    dest_dir: Path,
+    *,
+    fetch=get_bytes,
+) -> list[VerifiedWheel]:
+    """逐一下载目标 wheel 并复算 SHA-256，防止文件被篡改或截断。"""
+    verified: list[VerifiedWheel] = []
+    for spec in wheels:
+        try:
+            content = fetch(spec.url, limit=_MAX_WHEEL_BYTES, timeout=30, allow_redirects=False)
+        except (HTTPException, EOFError, OSError) as exc:
+            raise ValueError(f"failed to download wheel {spec.filename}: {exc}") from exc
+        actual = hashlib.sha256(content).hexdigest()
+        if actual != spec.sha256:
+            raise ValueError(f"PyPI wheel SHA-256 mismatch for {spec.filename}")
+        target = dest_dir / spec.filename
+        target.write_bytes(content)
+        verified.append(VerifiedWheel(filename=spec.filename, sha256=actual, path=target))
+    return verified
+
+
+def run_host_compliance_check(
+    *,
+    host_repo: Path,
+    host_python: Path,
+    wheels: list[VerifiedWheel],
+    candidate_origin: CandidateOrigin,
+    policy: CompliancePolicy,
+    allowlisted: list[AllowArtifact],
+    timeout: float = 180.0,
+) -> dict:
+    """调用固定提交宿主的 plugin_compliance_check.py 对实包 wheel 复跑并解析 JSON 报告。"""
+    script = host_repo / "scripts" / "plugin_compliance_check.py"
+    if not script.is_file():
+        raise ValueError(f"host compliance script not found: {script}")
+    cmd = [
+        str(host_python),
+        "-B",
+        str(script),
+        *(str(w.path) for w in wheels),
+        "--mode",
+        "pr-ci",
+        "--candidate-origin",
+        candidate_origin,
+        "--enforcement",
+        policy.enforcement,
+        "--expected-wheels",
+        str(len(wheels)),
+        "--require-non-empty",
+        "--json",
+    ]
+    if policy.release_mode:
+        cmd.append("--release")
+    for item in allowlisted:
+        cmd.extend(["--allow-artifact", item.sha256, item.reason])
+
+    proc = subprocess.run(
+        cmd,
+        cwd=host_repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        stderr = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["unknown error"]
+        raise ValueError(f"host checker exited {proc.returncode}: {stderr[0]}")
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise ValueError(f"host checker returned invalid JSON: {exc}") from exc
+    if not isinstance(report, dict):
+        raise ValueError("host checker report must be a JSON object")
+    return report
+
+
+def evaluate_package(
+    *,
+    policy: CompliancePolicy,
+    payload: dict,
+    entry: dict,
+    host_repo: Path,
+    host_python: Path | None = None,
+    fetch=get_bytes,
+    runner: Callable[..., dict] = run_host_compliance_check,
+) -> PackageComplianceResult:
+    """对单个插件的目标版本全部未撤回 wheel 执行市场侧合规复跑。"""
+    pkg_name = entry["package_name"]
+    plugin_name = entry["plugin_name"]
+    version = entry["version"]
+    origin = resolve_candidate_origin(policy, entry)
+    python_bin = host_python or Path(sys.executable)
+
+    try:
+        specs = select_target_wheels(payload, entry)
+    except ValueError as exc:
+        return PackageComplianceResult(
+            package_name=pkg_name,
+            plugin_name=plugin_name,
+            version=version,
+            candidate_origin=origin,
+            status="error",
+            blocked=True,
+            tool_error=True,
+            wheels=(),
+            allowlisted_artifacts=(),
+            blocking_rules=(),
+            findings_count=0,
+            findings=(),
+            error=str(exc),
+        )
+
+    if not specs:
+        return PackageComplianceResult(
+            package_name=pkg_name,
+            plugin_name=plugin_name,
+            version=version,
+            candidate_origin=origin,
+            status="fail",
+            blocked=True,
+            tool_error=False,
+            wheels=(),
+            allowlisted_artifacts=(),
+            blocking_rules=("BASE-S01",),
+            findings_count=1,
+            findings=(
+                {
+                    "rule": "BASE-S01",
+                    "category": "NO_VERIFIABLE_WHEEL",
+                    "severity": "BLOCKER",
+                    "error": "目标版本缺少可校验的未撤回 bdist_wheel",
+                },
+            ),
+        )
+
+    wheel_summary = tuple({"filename": w.filename, "sha256": w.sha256} for w in specs)
+    allow_map = {item.sha256: item for item in policy.allow_artifacts}
+    matched_allows = [allow_map[w.sha256] for w in specs if w.sha256 in allow_map]
+    allow_summary = tuple({"sha256": a.sha256, "reason": a.reason} for a in matched_allows)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="mas-market-check-") as temp_root:
+            verified = download_verified_wheels(specs, Path(temp_root), fetch=fetch)
+            report = runner(
+                host_repo=host_repo,
+                host_python=python_bin,
+                wheels=verified,
+                candidate_origin=origin,
+                policy=policy,
+                allowlisted=matched_allows,
+            )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return PackageComplianceResult(
+            package_name=pkg_name,
+            plugin_name=plugin_name,
+            version=version,
+            candidate_origin=origin,
+            status="error",
+            blocked=True,
+            tool_error=True,
+            wheels=wheel_summary,
+            allowlisted_artifacts=allow_summary,
+            blocking_rules=(),
+            findings_count=0,
+            findings=(),
+            error=str(exc),
+        )
+
+    tool_error = bool(report.get("tool_error", False))
+    provenance = report.get("provenance")
+    expected_digests = {w.sha256 for w in specs}
+    reported_digests = {
+        item.get("wheel_sha256")
+        for item in (provenance if isinstance(provenance, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("wheel_sha256"), str)
+    }
+    if not tool_error and reported_digests != expected_digests:
+        return PackageComplianceResult(
+            package_name=pkg_name,
+            plugin_name=plugin_name,
+            version=version,
+            candidate_origin=origin,
+            status="error",
+            blocked=True,
+            tool_error=True,
+            wheels=wheel_summary,
+            allowlisted_artifacts=allow_summary,
+            blocking_rules=(),
+            findings_count=0,
+            findings=(),
+            error="host checker provenance SHA-256 mismatch",
+        )
+
+    raw_findings = report.get("findings")
+    findings = tuple(item for item in (raw_findings or []) if isinstance(item, dict))
+    blocked = bool(report.get("blocked", False))
+    blocking_rules = tuple(
+        sorted(
+            {
+                str(item["rule"])
+                for item in findings
+                if isinstance(item.get("rule"), str)
+                and not item.get("exempted", False)
+                and item.get("severity") in {"BLOCKER", "ERROR"}
+            }
+        )
+    )
+    status: Literal["pass", "fail", "error"] = (
+        "error" if tool_error else "fail" if blocked else "pass"
+    )
+    return PackageComplianceResult(
+        package_name=pkg_name,
+        plugin_name=plugin_name,
+        version=version,
+        candidate_origin=origin,
+        status=status,
+        blocked=blocked,
+        tool_error=tool_error,
+        wheels=wheel_summary,
+        allowlisted_artifacts=allow_summary,
+        blocking_rules=blocking_rules,
+        findings_count=len(findings),
+        findings=findings,
+    )
+
+
+def build_evidence_document(
+    policy: CompliancePolicy,
+    results: list[PackageComplianceResult],
+    *,
+    catalog_revision: str,
+    generated_at: datetime | None = None,
+) -> dict:
+    """生成绑定目录摘要、固定宿主提交与逐文件 wheel SHA-256 的市场合规证据文档。"""
+    stamp = generated_at or datetime.now(UTC)
+    packages = {
+        package_key(item.package_name): item.to_evidence_entry()
+        for item in sorted(results, key=lambda item: package_key(item.package_name))
+    }
+    return {
+        "schema_version": 1,
+        "generated_at": stamp.isoformat(),
+        "catalog_revision": catalog_revision,
+        "host_repository": policy.host_repository,
+        "host_commit": policy.host_commit,
+        "mode": policy.mode,
+        "enforcement": policy.enforcement,
+        "release_mode": policy.release_mode,
+        "summary": {
+            "checked": len(results),
+            "passed": sum(1 for item in results if item.status == "pass"),
+            "failed": sum(1 for item in results if item.status == "fail"),
+            "errors": sum(1 for item in results if item.status == "error"),
+        },
+        "packages": packages,
+    }

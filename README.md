@@ -15,7 +15,8 @@ uv run plugin-index [--public-url <URL>] [--discover]
 #### 产物
 
 -  `api/v1/plugins.json`：v2 插件目录，包含可选的头像和 PyPI 组织标识。
--  `collect-report.json`：记录检查结果、黑名单命中和已移除插件的头像。
+-  `collect-report.json`：记录检查结果、黑名单命中、市场合规汇总和已移除插件的头像。
+-  `compliance-evidence.json`：按固定宿主提交与逐文件 wheel SHA-256 签发的市场合规复跑证据。
 - `plugin-catalog`：工作流产物，保留 7 天。
 
 ## 工作机制
@@ -39,6 +40,18 @@ uv run plugin-index [--public-url <URL>] [--discover]
 3. **检查并生成目录。** 先按包名黑名单过滤候选，再逐包读取 PyPI 发行元数据。通过用户和组织黑名单检查、且满足收录要求的项目，才会写入本轮生成的完整目录。
 
 已收录的包如果未列在手工补录配置中，且 PyPI 明确返回 `404`，就会从新目录移除。已收录或手工补录的包遇到其他读取错误或声明失效时，本轮中止，保留上一版公开目录。
+
+### 市场合规复跑与准入机制
+
+按第三期定稿（方案 A / A / B），市场仓库作为唯一合规签发方，不直接信任插件作者侧 CI 报告，发行版客户端也永远不核验合规报告。采集器默认读取 [config/compliance.json](config/compliance.json)：
+
+- `host_repository` / `host_commit`：固定 40 位提交 SHA 的主仓 `AUTO-MAS`，确保市场侧按统一规则版本复跑。
+- `mode`：
+  - `report`（默认观察阶段）：逐一下载并核对目标版本全部未撤回 `.whl` 的 PyPI SHA-256，调用主仓 `scripts/plugin_compliance_check.py` 复跑并写入 `compliance-evidence.json` 与 `collect-report.json`，暂不剔除存量目录项。
+  - `enforce`（硬准入阶段）：合规未通过或缺少可校验 `.whl` 的包将被拒收（写入 `compliance_rejected` 并从目录排除）；工具故障或下载异常对已知包采用 fail-closed 策略，保留上一版公开目录避免误下架。
+  - `off`：关闭市场合规复跑。
+- `official_organizations` / `official_packages`：官方来源清单（默认 PyPI 组织 `auto-mas`），映射为 `--candidate-origin official`；未命中者按 `community` 严格执行 `BASE-S14`（拒收自编译原生二进制与 PyArmor / JS Packer）。
+- `allow_artifacts`：维护者按实际 wheel 64 位 SHA-256 与明确理由配置的显式例外白名单（`--allow-artifact SHA256 REASON`）。
 
 ### 黑名单机制
 

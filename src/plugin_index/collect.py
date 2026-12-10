@@ -19,6 +19,7 @@ from .changelog import fetch_markdown, release_notes
 from .compliance import (
     CompliancePolicy,
     PackageComplianceResult,
+    abspath_no_symlink,
     build_evidence_document,
     evaluate_package,
 )
@@ -377,8 +378,10 @@ def main() -> int:
                 compliance_evaluator = partial(
                     evaluate_package,
                     policy=compliance_policy,
-                    host_repo=args.host_repo.resolve(),
-                    host_python=args.host_python.resolve() if args.host_python else None,
+                    host_repo=Path(os.path.abspath(args.host_repo)),
+                    host_python=(
+                        Path(abspath_no_symlink(args.host_python)) if args.host_python else None
+                    ),
                 )
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))

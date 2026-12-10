@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sys
+import venv
 from copy import deepcopy
 from email.message import Message
 from io import BytesIO
@@ -18,14 +19,15 @@ from plugin_index.compliance import (
     AllowArtifact,
     CompliancePolicy,
     PackageComplianceResult,
+    abspath_no_symlink,
     download_verified_wheels,
     evaluate_package,
     resolve_candidate_origin,
+    resolve_wheel_target_platforms,
     select_target_wheels,
-    wheel_targets_supported_platform,
 )
 
-HOST_SHA = "2ee887e539f6c434636da1567013d8b9b4a376b6"
+HOST_SHA = "19cc529bf83cc246e10fe0cc8eaabe8f7bbe947d"
 SAMPLE_SHA = "a" * 64
 SAMPLE_SHA_2 = "b" * 64
 
@@ -244,21 +246,45 @@ def test_resolve_candidate_origin_and_host_commit_and_provenance_checks(tmp_path
     assert mismatch.tool_error is True
 
 
+def test_abspath_no_symlink_preserves_symlink_path(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert abspath_no_symlink(Path("python3")) == "python3"
+    rel = Path("rel-host/.venv/bin/python")
+    assert abspath_no_symlink(rel) == os.path.abspath(str(rel))
+
+    base = tmp_path / "base-python"
+    base.write_text("base", encoding="utf-8")
+    link = tmp_path / "rel-host" / ".venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    try:
+        os.symlink(base, link)
+    except OSError:
+        return
+    resolved = abspath_no_symlink(rel)
+    assert resolved == os.path.abspath(str(link))
+    assert resolved != str(base.resolve())
+
+
 def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: Path) -> None:
-    assert wheel_targets_supported_platform(
-        "auto_mas_demo-1.0.0-py3-none-win_amd64.whl", current_platform="linux"
-    ) == (True, False)
-    assert wheel_targets_supported_platform(
-        "auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl", current_platform="linux"
-    ) == (True, True)
-    assert wheel_targets_supported_platform(
-        "auto_mas_demo-1.0.0-cp311-cp311-win32.whl", current_platform="linux"
-    ) == (False, False)
+    assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-py3-none-any.whl") == (
+        "win_amd64",
+        "linux_x86_64",
+    )
+    assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-py3-none-win_amd64.whl") == (
+        "win_amd64",
+    )
+    assert resolve_wheel_target_platforms(
+        "auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_17_aarch64.whl"
+    ) == ("linux_aarch64",)
+    assert resolve_wheel_target_platforms(
+        "auto_mas_demo-1.0.0-cp312-cp312-macosx_11_0_universal2.whl"
+    ) == ("macosx_x86_64", "macosx_arm64")
+    assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-cp311-cp311-win32.whl") == ()
 
     win_bytes = b"win-wheel"
-    linux_bytes = b"linux-wheel"
+    arm_bytes = b"linux-arm64-wheel"
     win_sha = hashlib.sha256(win_bytes).hexdigest()
-    linux_sha = hashlib.sha256(linux_bytes).hexdigest()
+    arm_sha = hashlib.sha256(arm_bytes).hexdigest()
     entry = {"package_name": "auto-mas-demo", "plugin_name": "demo", "version": "1.0.0"}
     payload = {
         "urls": [
@@ -271,20 +297,67 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
             },
             {
                 "packagetype": "bdist_wheel",
-                "filename": "auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl",
-                "url": "https://files.pythonhosted.org/packages/l/auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl",
-                "digests": {"sha256": linux_sha},
+                "filename": "auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_17_aarch64.whl",
+                "url": "https://files.pythonhosted.org/packages/l/auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_17_aarch64.whl",
+                "digests": {"sha256": arm_sha},
                 "yanked": False,
             },
         ]
     }
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], str | None]] = []
 
     def runner(**kwargs) -> dict:
         wheels = kwargs["wheels"]
-        calls.append([w.filename for w in wheels])
+        target_platform = kwargs["target_platform"]
+        calls.append(([w.filename for w in wheels], target_platform))
         (wheel,) = wheels
-        if "win_amd64" in wheel.filename:
+        return {
+            "host_commit": HOST_SHA,
+            "tool_error": False,
+            "blocked": False,
+            "provenance": [{"wheel_sha256": wheel.sha256}],
+            "findings": [],
+        }
+
+    def fetch(url, **_):
+        return win_bytes if "win_amd64" in url else arm_bytes
+
+    result = evaluate_package(
+        payload,
+        entry,
+        policy=_policy("enforce"),
+        host_repo=tmp_path,
+        fetch=fetch,
+        runner=runner,
+    )
+    assert calls == [
+        (["auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_17_aarch64.whl"], "linux_aarch64"),
+        (["auto_mas_demo-1.0.0-py3-none-win_amd64.whl"], "win_amd64"),
+    ]
+    assert result.status == "pass"
+    assert result.blocked is False
+
+    # 纯 Python wheel 需同时按 win_amd64 与 linux_x86_64 复跑，确保 Windows 条件依赖冲突被检出
+    pure_bytes = b"pure-wheel"
+    pure_sha = hashlib.sha256(pure_bytes).hexdigest()
+    pure_payload = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "auto_mas_demo-1.0.0-py3-none-any.whl",
+                "url": "https://files.pythonhosted.org/packages/p/auto_mas_demo-1.0.0-py3-none-any.whl",
+                "digests": {"sha256": pure_sha},
+                "yanked": False,
+            }
+        ]
+    }
+    pure_targets: list[str | None] = []
+
+    def pure_runner(**kwargs) -> dict:
+        target = kwargs["target_platform"]
+        pure_targets.append(target)
+        wheel = kwargs["wheels"][0]
+        if target == "win_amd64":
             return {
                 "host_commit": HOST_SHA,
                 "tool_error": False,
@@ -293,9 +366,9 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
                 "findings": [
                     {
                         "rule": "BASE-S03",
-                        "category": "WHEEL_TAG_INCOMPATIBLE",
+                        "category": "CORE_DEPENDENCY_CONFLICT",
                         "severity": "BLOCKER",
-                        "error": "cross-os runner tag mismatch",
+                        "error": "win32 conditional dependency conflict",
                     }
                 ],
             }
@@ -307,26 +380,20 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
             "findings": [],
         }
 
-    def fetch(url, **_):
-        return win_bytes if "win_amd64" in url else linux_bytes
-
-    result = evaluate_package(
-        payload,
+    pure_result = evaluate_package(
+        pure_payload,
         entry,
         policy=_policy("enforce"),
         host_repo=tmp_path,
-        fetch=fetch,
-        runner=runner,
-        current_platform="linux",
+        fetch=lambda *_, **__: pure_bytes,
+        runner=pure_runner,
     )
-    assert calls == [
-        ["auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl"],
-        ["auto_mas_demo-1.0.0-py3-none-win_amd64.whl"],
-    ]
-    assert result.status == "pass"
-    assert result.blocked is False
+    assert pure_targets == ["win_amd64", "linux_x86_64"]
+    assert pure_result.status == "fail"
+    assert pure_result.blocked is True
+    assert pure_result.blocking_rules == ("BASE-S03",)
 
-    # 不受支持的目标平台（例如 cp311-win32）不得被跨平台过滤，仍须阻断
+    # 不受支持的目标平台（例如 cp311-win32）由宿主直接阻断，不被市场侧跳过
     bad_bytes = b"unsupported-wheel"
     bad_sha = hashlib.sha256(bad_bytes).hexdigest()
     bad_payload = {
@@ -360,7 +427,6 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
                 }
             ],
         },
-        current_platform="linux",
     )
     assert bad_result.status == "fail"
     assert bad_result.blocked is True
@@ -370,15 +436,30 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
 def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
     project, tmp_path: Path, monkeypatch
 ) -> None:
-    """用真实 CLI 入口 + 相对 --host-repo / --host-python 路径走通采集与证据产出。"""
+    """用真实 CLI 入口 + 真实虚拟环境相对路径走通采集、venv 激活与多目标平台复跑。"""
     monkeypatch.chdir(tmp_path)
     host_dir = Path("rel-host")
+    venv_dir = host_dir / ".venv"
+    venv.EnvBuilder(symlinks=(os.name != "nt"), with_pip=False).create(venv_dir)
+    rel_python = (
+        venv_dir / "Scripts" / "python.exe" if os.name == "nt" else venv_dir / "bin" / "python"
+    )
     script = host_dir / "scripts" / "plugin_compliance_check.py"
     script.parent.mkdir(parents=True)
+    targets_log = tmp_path / "invoked-targets.log"
     script.write_text(
         "import hashlib, json, sys\n"
         "from pathlib import Path\n"
-        "wheel = Path(sys.argv[1])\n"
+        "expected_venv = (Path.cwd() / '.venv').resolve()\n"
+        "actual_prefix = Path(sys.prefix).resolve()\n"
+        "assert actual_prefix == expected_venv, (actual_prefix, expected_venv)\n"
+        "args = sys.argv[1:]\n"
+        "wheel = Path(args[0])\n"
+        "assert '--python-version' in args\n"
+        "assert args[args.index('--python-version') + 1] == '3.12'\n"
+        "target = args[args.index('--target-platform') + 1]\n"
+        f"with open({str(targets_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(target + '\\n')\n"
         "sha = hashlib.sha256(wheel.read_bytes()).hexdigest()\n"
         f"print(json.dumps({{'host_commit': '{HOST_SHA}', 'tool_error': False, 'blocked': False, "
         "'provenance': [{'wheel_sha256': sha}], 'findings': []}))\n",
@@ -420,12 +501,6 @@ def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
         ),
         encoding="utf-8",
     )
-
-    # 通过相对路径调用真实 Python 解释器（同盘符时构造真正相对路径，验证 cwd 切换不丢解释器）
-    try:
-        rel_python = Path(os.path.relpath(sys.executable, tmp_path))
-    except ValueError:
-        rel_python = Path(sys.executable)
 
     def fake_urlopen(request, *, timeout):
         url = request.full_url
@@ -472,6 +547,7 @@ def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
     )
 
     assert main() == 0
+    assert targets_log.read_text(encoding="utf-8").splitlines() == ["win_amd64", "linux_x86_64"]
     catalog_doc = json.loads((tmp_path / "out/plugins.json").read_text(encoding="utf-8"))
     report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))
     evidence_doc = json.loads((tmp_path / "out/evidence.json").read_text(encoding="utf-8"))

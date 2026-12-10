@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -33,13 +34,30 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _VALID_MODES = frozenset({"off", "report", "enforce"})
 _VALID_ENFORCEMENTS = frozenset({"shadow", "enforce-new", "enforce-strict"})
+TARGET_PYTHON_VERSION = "3.12"
 _TARGET_PY_MINOR = 12
 _CP3_RE = re.compile(r"^cp3(\d+)$")
-_LINUX_PLAT_RE = re.compile(
-    r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_(?:x86_64|aarch64)$"
+_LINUX_ARCH_PATTERNS: dict[str, re.Pattern[str]] = {
+    "linux_x86_64": re.compile(
+        r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_x86_64$"
+    ),
+    "linux_aarch64": re.compile(
+        r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_aarch64$"
+    ),
+}
+_MACOS_ARCH_PATTERNS: dict[str, re.Pattern[str]] = {
+    "macosx_x86_64": re.compile(r"^macosx_\d+_\d+_(?:x86_64|universal2)$"),
+    "macosx_arm64": re.compile(r"^macosx_\d+_\d+_(?:arm64|universal2)$"),
+}
+_PURE_WHEEL_TARGETS: tuple[str, ...] = ("win_amd64", "linux_x86_64")
+_ALL_TARGETS: tuple[str, ...] = (
+    "win_amd64",
+    "win_arm64",
+    "linux_x86_64",
+    "linux_aarch64",
+    "macosx_x86_64",
+    "macosx_arm64",
 )
-_MACOS_PLAT_RE = re.compile(r"^macosx_\d+_\d+_(?:x86_64|arm64|universal2)$")
-_WINDOWS_PLATS = frozenset({"win_amd64", "win_arm64"})
 
 
 @dataclass(frozen=True)
@@ -204,7 +222,7 @@ def resolve_candidate_origin(policy: CompliancePolicy, entry: dict) -> Candidate
 
 def _is_supported_python_abi(tag: Tag) -> bool:
     interp, abi = tag.interpreter, tag.abi
-    if interp in {"py3", "py312"} and abi == "none":
+    if interp in {"py3", f"py3{_TARGET_PY_MINOR}"} and abi == "none":
         return True
     if interp == f"cp3{_TARGET_PY_MINOR}" and abi in {f"cp3{_TARGET_PY_MINOR}", "abi3", "none"}:
         return True
@@ -214,49 +232,34 @@ def _is_supported_python_abi(tag: Tag) -> bool:
     return False
 
 
-def _platform_os_family(plat: str) -> Literal["any", "win32", "linux", "darwin"] | None:
+def _platform_targets_for_tag(plat: str) -> tuple[str, ...]:
     if plat == "any":
-        return "any"
-    if plat in _WINDOWS_PLATS:
-        return "win32"
-    if _LINUX_PLAT_RE.fullmatch(plat):
-        return "linux"
-    if _MACOS_PLAT_RE.fullmatch(plat):
-        return "darwin"
-    return None
+        return _PURE_WHEEL_TARGETS
+    if plat in {"win_amd64", "win_arm64"}:
+        return (plat,)
+    matched: list[str] = []
+    for target, pattern in _LINUX_ARCH_PATTERNS.items():
+        if pattern.fullmatch(plat):
+            matched.append(target)
+    for target, pattern in _MACOS_ARCH_PATTERNS.items():
+        if pattern.fullmatch(plat):
+            matched.append(target)
+    return tuple(matched)
 
 
-def wheel_targets_supported_platform(
-    filename: str, *, current_platform: str | None = None
-) -> tuple[bool, bool]:
-    """判断 wheel 是否面向受支持的 AUTO-MAS Python 3.12 目标平台，以及是否匹配当前 runner OS。"""
-    runner_os = current_platform or sys.platform
-    if runner_os.startswith("linux"):
-        runner_family = "linux"
-    elif runner_os == "win32":
-        runner_family = "win32"
-    elif runner_os == "darwin":
-        runner_family = "darwin"
-    else:
-        runner_family = runner_os
-
+def resolve_wheel_target_platforms(filename: str) -> tuple[str, ...]:
+    """解析单个 wheel 面向的受支持目标 (OS, 架构) 列表；无匹配时返回空元组交由宿主阻断。"""
     try:
         _, _, _, tags = parse_wheel_filename(filename)
     except ValueError:
-        return False, False
+        return ()
 
-    supported = False
-    matches_runner = False
+    targets: set[str] = set()
     for tag in tags:
         if not _is_supported_python_abi(tag):
             continue
-        family = _platform_os_family(tag.platform)
-        if family is None:
-            continue
-        supported = True
-        if family == "any" or family == runner_family:
-            matches_runner = True
-    return supported, matches_runner
+        targets.update(_platform_targets_for_tag(tag.platform))
+    return tuple(target for target in _ALL_TARGETS if target in targets)
 
 
 def select_target_wheels(payload: dict, entry: dict) -> list[WheelSpec]:
@@ -317,16 +320,17 @@ def download_verified_wheels(
         actual = hashlib.sha256(content).hexdigest()
         if actual != spec.sha256:
             raise ValueError(f"PyPI wheel SHA-256 mismatch for {spec.filename}")
-        target = (dest_dir / spec.filename).resolve()
+        target = Path(os.path.abspath(dest_dir / spec.filename))
         target.write_bytes(content)
         verified.append(VerifiedWheel(filename=spec.filename, sha256=actual, path=target))
     return verified
 
 
-def _resolve_executable(executable: Path) -> str:
+def abspath_no_symlink(executable: Path) -> str:
+    """将解释器路径转为绝对路径但不跟随符号链接，确保 Python 正确识别 .venv。"""
     raw = str(executable)
     if executable.is_absolute() or "/" in raw or "\\" in raw or executable.exists():
-        return str(executable.resolve())
+        return os.path.abspath(raw)
     return raw
 
 
@@ -338,30 +342,35 @@ def run_host_compliance_check(
     candidate_origin: CandidateOrigin,
     policy: CompliancePolicy,
     allowlisted: list[AllowArtifact],
+    target_platform: str | None = None,
     timeout: float = 180.0,
 ) -> dict:
-    """调用固定提交宿主的 plugin_compliance_check.py 对实包 wheel 复跑并解析 JSON 报告。"""
-    resolved_repo = host_repo.resolve()
-    resolved_python = _resolve_executable(host_python)
-    script = (resolved_repo / "scripts" / "plugin_compliance_check.py").resolve()
+    """调用固定提交宿主的 plugin_compliance_check.py 按目标平台对实包 wheel 复跑。"""
+    resolved_repo = Path(os.path.abspath(host_repo))
+    resolved_python = abspath_no_symlink(host_python)
+    script = resolved_repo / "scripts" / "plugin_compliance_check.py"
     if not script.is_file():
         raise ValueError(f"host compliance script not found: {script}")
     cmd = [
         resolved_python,
         "-B",
         str(script),
-        *(str(w.path.resolve()) for w in wheels),
+        *(os.path.abspath(w.path) for w in wheels),
         "--mode",
         "pr-ci",
         "--candidate-origin",
         candidate_origin,
         "--enforcement",
         policy.enforcement,
+        "--python-version",
+        TARGET_PYTHON_VERSION,
         "--expected-wheels",
         str(len(wheels)),
         "--require-non-empty",
         "--json",
     ]
+    if target_platform is not None:
+        cmd.extend(["--target-platform", target_platform])
     if policy.release_mode:
         cmd.append("--release")
     for item in allowlisted:
@@ -425,14 +434,13 @@ def evaluate_package(
     host_python: Path | None = None,
     fetch=get_bytes,
     runner: Callable[..., dict] = run_host_compliance_check,
-    current_platform: str | None = None,
 ) -> PackageComplianceResult:
-    """对单个插件的目标版本全部未撤回 wheel 逐份执行市场侧合规复跑并核验宿主 SHA。"""
+    """对单个插件目标版本全部未撤回 wheel 按目标平台逐份复跑并核验宿主 SHA。"""
     pkg_name = entry["package_name"]
     plugin_name = entry["plugin_name"]
     version = entry["version"]
     origin = resolve_candidate_origin(policy, entry)
-    resolved_repo = host_repo.resolve()
+    repo_path = Path(os.path.abspath(host_repo))
     python_bin = host_python if host_python is not None else Path(sys.executable)
 
     try:
@@ -477,87 +485,85 @@ def evaluate_package(
     allow_summary = tuple({"sha256": a.sha256, "reason": a.reason} for a in matched_allows)
 
     all_findings: list[dict] = []
+    seen_finding_keys: set[tuple] = set()
     any_blocked = False
     try:
         with tempfile.TemporaryDirectory(prefix="mas-market-check-") as temp_root:
             verified = download_verified_wheels(specs, Path(temp_root), fetch=fetch)
             for wheel in verified:
                 wheel_allows = [allow_map[wheel.sha256]] if wheel.sha256 in allow_map else []
-                report = runner(
-                    host_repo=resolved_repo,
-                    host_python=python_bin,
-                    wheels=[wheel],
-                    candidate_origin=origin,
-                    policy=policy,
-                    allowlisted=wheel_allows,
-                )
-                if bool(report.get("tool_error", False)):
-                    return _error_result(
-                        pkg_name=pkg_name,
-                        plugin_name=plugin_name,
-                        version=version,
-                        origin=origin,
-                        wheel_summary=wheel_summary,
-                        allow_summary=allow_summary,
-                        error=f"host checker reported tool_error for {wheel.filename}",
+                targets = resolve_wheel_target_platforms(wheel.filename) or ("linux_x86_64",)
+                for target_platform in targets:
+                    report = runner(
+                        host_repo=repo_path,
+                        host_python=python_bin,
+                        wheels=[wheel],
+                        candidate_origin=origin,
+                        policy=policy,
+                        allowlisted=wheel_allows,
+                        target_platform=target_platform,
                     )
-                reported_commit = report.get("host_commit")
-                if reported_commit != policy.host_commit:
-                    return _error_result(
-                        pkg_name=pkg_name,
-                        plugin_name=plugin_name,
-                        version=version,
-                        origin=origin,
-                        wheel_summary=wheel_summary,
-                        allow_summary=allow_summary,
-                        error=(
-                            f"host checker commit mismatch: expected {policy.host_commit}, "
-                            f"got {reported_commit!r}"
-                        ),
-                    )
-                provenance = report.get("provenance")
-                reported_digests = {
-                    item.get("wheel_sha256")
-                    for item in (provenance if isinstance(provenance, list) else [])
-                    if isinstance(item, dict) and isinstance(item.get("wheel_sha256"), str)
-                }
-                if reported_digests != {wheel.sha256}:
-                    return _error_result(
-                        pkg_name=pkg_name,
-                        plugin_name=plugin_name,
-                        version=version,
-                        origin=origin,
-                        wheel_summary=wheel_summary,
-                        allow_summary=allow_summary,
-                        error=f"host checker provenance SHA-256 mismatch for {wheel.filename}",
-                    )
-
-                raw_findings = [
-                    item for item in (report.get("findings") or []) if isinstance(item, dict)
-                ]
-                is_supported_target, matches_runner = wheel_targets_supported_platform(
-                    wheel.filename, current_platform=current_platform
-                )
-                if is_supported_target and not matches_runner:
-                    filtered = [
-                        item
-                        for item in raw_findings
-                        if not (
-                            item.get("rule") == "BASE-S03"
-                            and item.get("category") == "WHEEL_TAG_INCOMPATIBLE"
+                    if bool(report.get("tool_error", False)):
+                        return _error_result(
+                            pkg_name=pkg_name,
+                            plugin_name=plugin_name,
+                            version=version,
+                            origin=origin,
+                            wheel_summary=wheel_summary,
+                            allow_summary=allow_summary,
+                            error=(
+                                f"host checker reported tool_error for {wheel.filename} "
+                                f"({target_platform})"
+                            ),
                         )
-                    ]
-                    wheel_blocked = policy.enforcement != "shadow" and any(
-                        not item.get("exempted", False)
-                        and item.get("severity") in {"BLOCKER", "ERROR"}
-                        for item in filtered
-                    )
-                    raw_findings = filtered
-                else:
-                    wheel_blocked = bool(report.get("blocked", False))
+                    reported_commit = report.get("host_commit")
+                    if reported_commit != policy.host_commit:
+                        return _error_result(
+                            pkg_name=pkg_name,
+                            plugin_name=plugin_name,
+                            version=version,
+                            origin=origin,
+                            wheel_summary=wheel_summary,
+                            allow_summary=allow_summary,
+                            error=(
+                                f"host checker commit mismatch: expected {policy.host_commit}, "
+                                f"got {reported_commit!r}"
+                            ),
+                        )
+                    provenance = report.get("provenance")
+                    reported_digests = {
+                        item.get("wheel_sha256")
+                        for item in (provenance if isinstance(provenance, list) else [])
+                        if isinstance(item, dict) and isinstance(item.get("wheel_sha256"), str)
+                    }
+                    if reported_digests != {wheel.sha256}:
+                        return _error_result(
+                            pkg_name=pkg_name,
+                            plugin_name=plugin_name,
+                            version=version,
+                            origin=origin,
+                            wheel_summary=wheel_summary,
+                            allow_summary=allow_summary,
+                            error=f"host checker provenance SHA-256 mismatch for {wheel.filename}",
+                        )
 
-                all_findings.extend(raw_findings)
-                any_blocked = any_blocked or wheel_blocked
+                    for item in report.get("findings") or []:
+                        if not isinstance(item, dict):
+                            continue
+                        dedup_key = (
+                            item.get("rule"),
+                            item.get("category"),
+                            item.get("file"),
+                            item.get("line"),
+                            item.get("error"),
+                            item.get("severity"),
+                            item.get("exempted"),
+                        )
+                        if dedup_key not in seen_finding_keys:
+                            seen_finding_keys.add(dedup_key)
+                            all_findings.append(item)
+                    if bool(report.get("blocked", False)):
+                        any_blocked = True
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return _error_result(
             pkg_name=pkg_name,

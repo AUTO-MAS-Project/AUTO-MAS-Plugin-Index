@@ -2,12 +2,18 @@
 
 import hashlib
 import json
+import os
+import sys
 from copy import deepcopy
+from email.message import Message
+from io import BytesIO
 from pathlib import Path
+from urllib.response import addinfourl
 
 import pytest
 
-from plugin_index.collect import collect
+from plugin_index import http as http_mod
+from plugin_index.collect import collect, main
 from plugin_index.compliance import (
     AllowArtifact,
     CompliancePolicy,
@@ -16,6 +22,7 @@ from plugin_index.compliance import (
     evaluate_package,
     resolve_candidate_origin,
     select_target_wheels,
+    wheel_targets_supported_platform,
 )
 
 HOST_SHA = "2ee887e539f6c434636da1567013d8b9b4a376b6"
@@ -142,7 +149,7 @@ def test_download_verified_wheels_detects_digest_mismatch(tmp_path: Path) -> Non
         download_verified_wheels(specs, tmp_path, fetch=lambda *_, **__: b"tampered")
 
 
-def test_resolve_candidate_origin_and_evaluate_package_provenance_check(tmp_path: Path) -> None:
+def test_resolve_candidate_origin_and_host_commit_and_provenance_checks(tmp_path: Path) -> None:
     policy = _policy(
         mode="enforce",
         official_packages=["auto-mas-special"],
@@ -180,6 +187,7 @@ def test_resolve_candidate_origin_and_evaluate_package_provenance_check(tmp_path
     def fake_runner(**kwargs) -> dict:
         captured.update(kwargs)
         return {
+            "host_commit": HOST_SHA,
             "tool_error": False,
             "blocked": False,
             "provenance": [{"wheel_sha256": digest}],
@@ -187,9 +195,9 @@ def test_resolve_candidate_origin_and_evaluate_package_provenance_check(tmp_path
         }
 
     result = evaluate_package(
+        payload,
+        entry,
         policy=policy,
-        payload=payload,
-        entry=entry,
         host_repo=tmp_path,
         fetch=lambda *_, **__: raw,
         runner=fake_runner,
@@ -198,14 +206,34 @@ def test_resolve_candidate_origin_and_evaluate_package_provenance_check(tmp_path
     assert result.candidate_origin == "community"
     assert captured["allowlisted"] == [AllowArtifact(sha256=digest, reason="approved native dll")]
 
-    # 若宿主报告里的 wheel_sha256 与实际下载文件不一致，必须报错而不是放行
-    mismatch = evaluate_package(
+    # 若宿主报告里的 host_commit 与配置策略不一致，必须按工具故障拦截，不得签发通过证据
+    wrong_host = evaluate_package(
+        payload,
+        entry,
         policy=policy,
-        payload=payload,
-        entry=entry,
         host_repo=tmp_path,
         fetch=lambda *_, **__: raw,
         runner=lambda **_: {
+            "host_commit": "0" * 40,
+            "tool_error": False,
+            "blocked": False,
+            "provenance": [{"wheel_sha256": digest}],
+            "findings": [],
+        },
+    )
+    assert wrong_host.status == "error"
+    assert wrong_host.tool_error is True
+    assert "commit mismatch" in (wrong_host.error or "")
+
+    # 若宿主报告里的 wheel_sha256 与实际下载文件不一致，必须报错而不是放行
+    mismatch = evaluate_package(
+        payload,
+        entry,
+        policy=policy,
+        host_repo=tmp_path,
+        fetch=lambda *_, **__: raw,
+        runner=lambda **_: {
+            "host_commit": HOST_SHA,
             "tool_error": False,
             "blocked": False,
             "provenance": [{"wheel_sha256": SAMPLE_SHA}],
@@ -214,6 +242,244 @@ def test_resolve_candidate_origin_and_evaluate_package_provenance_check(tmp_path
     )
     assert mismatch.status == "error"
     assert mismatch.tool_error is True
+
+
+def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: Path) -> None:
+    assert wheel_targets_supported_platform(
+        "auto_mas_demo-1.0.0-py3-none-win_amd64.whl", current_platform="linux"
+    ) == (True, False)
+    assert wheel_targets_supported_platform(
+        "auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl", current_platform="linux"
+    ) == (True, True)
+    assert wheel_targets_supported_platform(
+        "auto_mas_demo-1.0.0-cp311-cp311-win32.whl", current_platform="linux"
+    ) == (False, False)
+
+    win_bytes = b"win-wheel"
+    linux_bytes = b"linux-wheel"
+    win_sha = hashlib.sha256(win_bytes).hexdigest()
+    linux_sha = hashlib.sha256(linux_bytes).hexdigest()
+    entry = {"package_name": "auto-mas-demo", "plugin_name": "demo", "version": "1.0.0"}
+    payload = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "auto_mas_demo-1.0.0-py3-none-win_amd64.whl",
+                "url": "https://files.pythonhosted.org/packages/w/auto_mas_demo-1.0.0-py3-none-win_amd64.whl",
+                "digests": {"sha256": win_sha},
+                "yanked": False,
+            },
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl",
+                "url": "https://files.pythonhosted.org/packages/l/auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl",
+                "digests": {"sha256": linux_sha},
+                "yanked": False,
+            },
+        ]
+    }
+    calls: list[list[str]] = []
+
+    def runner(**kwargs) -> dict:
+        wheels = kwargs["wheels"]
+        calls.append([w.filename for w in wheels])
+        (wheel,) = wheels
+        if "win_amd64" in wheel.filename:
+            return {
+                "host_commit": HOST_SHA,
+                "tool_error": False,
+                "blocked": True,
+                "provenance": [{"wheel_sha256": wheel.sha256}],
+                "findings": [
+                    {
+                        "rule": "BASE-S03",
+                        "category": "WHEEL_TAG_INCOMPATIBLE",
+                        "severity": "BLOCKER",
+                        "error": "cross-os runner tag mismatch",
+                    }
+                ],
+            }
+        return {
+            "host_commit": HOST_SHA,
+            "tool_error": False,
+            "blocked": False,
+            "provenance": [{"wheel_sha256": wheel.sha256}],
+            "findings": [],
+        }
+
+    def fetch(url, **_):
+        return win_bytes if "win_amd64" in url else linux_bytes
+
+    result = evaluate_package(
+        payload,
+        entry,
+        policy=_policy("enforce"),
+        host_repo=tmp_path,
+        fetch=fetch,
+        runner=runner,
+        current_platform="linux",
+    )
+    assert calls == [
+        ["auto_mas_demo-1.0.0-py3-none-manylinux_2_17_x86_64.whl"],
+        ["auto_mas_demo-1.0.0-py3-none-win_amd64.whl"],
+    ]
+    assert result.status == "pass"
+    assert result.blocked is False
+
+    # 不受支持的目标平台（例如 cp311-win32）不得被跨平台过滤，仍须阻断
+    bad_bytes = b"unsupported-wheel"
+    bad_sha = hashlib.sha256(bad_bytes).hexdigest()
+    bad_payload = {
+        "urls": [
+            {
+                "packagetype": "bdist_wheel",
+                "filename": "auto_mas_demo-1.0.0-cp311-cp311-win32.whl",
+                "url": "https://files.pythonhosted.org/packages/b/auto_mas_demo-1.0.0-cp311-cp311-win32.whl",
+                "digests": {"sha256": bad_sha},
+                "yanked": False,
+            }
+        ]
+    }
+    bad_result = evaluate_package(
+        bad_payload,
+        entry,
+        policy=_policy("enforce"),
+        host_repo=tmp_path,
+        fetch=lambda *_, **__: bad_bytes,
+        runner=lambda **kw: {
+            "host_commit": HOST_SHA,
+            "tool_error": False,
+            "blocked": True,
+            "provenance": [{"wheel_sha256": kw["wheels"][0].sha256}],
+            "findings": [
+                {
+                    "rule": "BASE-S03",
+                    "category": "WHEEL_TAG_INCOMPATIBLE",
+                    "severity": "BLOCKER",
+                    "error": "unsupported python/platform",
+                }
+            ],
+        },
+        current_platform="linux",
+    )
+    assert bad_result.status == "fail"
+    assert bad_result.blocked is True
+    assert bad_result.blocking_rules == ("BASE-S03",)
+
+
+def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
+    project, tmp_path: Path, monkeypatch
+) -> None:
+    """用真实 CLI 入口 + 相对 --host-repo / --host-python 路径走通采集与证据产出。"""
+    monkeypatch.chdir(tmp_path)
+    host_dir = Path("rel-host")
+    script = host_dir / "scripts" / "plugin_compliance_check.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import hashlib, json, sys\n"
+        "from pathlib import Path\n"
+        "wheel = Path(sys.argv[1])\n"
+        "sha = hashlib.sha256(wheel.read_bytes()).hexdigest()\n"
+        f"print(json.dumps({{'host_commit': '{HOST_SHA}', 'tool_error': False, 'blocked': False, "
+        "'provenance': [{'wheel_sha256': sha}], 'findings': []}))\n",
+        encoding="utf-8",
+    )
+
+    wheel_bytes = b"real-cli-wheel"
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    pkg_payload = deepcopy(project)
+    pkg_payload["urls"] = [
+        {
+            "packagetype": "bdist_wheel",
+            "filename": f"auto_mas_demo-{pkg_payload['info']['version']}-py3-none-any.whl",
+            "url": (
+                "https://files.pythonhosted.org/packages/x/"
+                f"auto_mas_demo-{pkg_payload['info']['version']}-py3-none-any.whl"
+            ),
+            "digests": {"sha256": wheel_sha},
+            "yanked": False,
+        }
+    ]
+
+    (tmp_path / "packages.json").write_text('["auto-mas-demo"]', encoding="utf-8")
+    (tmp_path / "blacklist.json").write_text(
+        '{"packages": [], "pypi_users": [], "pypi_organizations": []}', encoding="utf-8"
+    )
+    (tmp_path / "compliance.json").write_text(
+        json.dumps(
+            {
+                "host_repository": "AUTO-MAS-Project/AUTO-MAS",
+                "host_commit": HOST_SHA,
+                "mode": "report",
+                "enforcement": "enforce-new",
+                "release_mode": False,
+                "official_organizations": ["auto-mas"],
+                "official_packages": [],
+                "allow_artifacts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 通过相对路径调用真实 Python 解释器（同盘符时构造真正相对路径，验证 cwd 切换不丢解释器）
+    try:
+        rel_python = Path(os.path.relpath(sys.executable, tmp_path))
+    except ValueError:
+        rel_python = Path(sys.executable)
+
+    def fake_urlopen(request, *, timeout):
+        url = request.full_url
+        headers = Message()
+        if url == "https://pypi.org/simple/":
+            headers["Content-Type"] = "application/vnd.pypi.simple.v1+json"
+            return addinfourl(BytesIO(b'{"projects": []}'), headers, url, 200)
+        if url.startswith("https://pypi.org/pypi/"):
+            headers["Content-Type"] = "application/json"
+            return addinfourl(BytesIO(json.dumps(pkg_payload).encode("utf-8")), headers, url, 200)
+        if url.startswith("https://files.pythonhosted.org/packages/"):
+            headers["Content-Type"] = "application/octet-stream"
+            return addinfourl(BytesIO(wheel_bytes), headers, url, 200)
+        raise AssertionError(f"unexpected URL: {url}")
+
+    class _FakeOpener:
+        def open(self, request, *, timeout):
+            return fake_urlopen(request, timeout=timeout)
+
+    monkeypatch.setattr(http_mod, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_mod, "build_opener", lambda *_: _FakeOpener())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plugin-index",
+            "--packages",
+            "packages.json",
+            "--blacklist",
+            "blacklist.json",
+            "--compliance-config",
+            "compliance.json",
+            "--host-repo",
+            "rel-host",
+            "--host-python",
+            str(rel_python),
+            "--output",
+            "out/plugins.json",
+            "--report",
+            "out/report.json",
+            "--compliance-output",
+            "out/evidence.json",
+        ],
+    )
+
+    assert main() == 0
+    catalog_doc = json.loads((tmp_path / "out/plugins.json").read_text(encoding="utf-8"))
+    report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))
+    evidence_doc = json.loads((tmp_path / "out/evidence.json").read_text(encoding="utf-8"))
+    assert len(catalog_doc["plugins"]) == 1
+    assert report_doc["compliance"]["passed"] == 1
+    assert evidence_doc["host_commit"] == HOST_SHA
+    assert evidence_doc["packages"]["auto-mas-demo"]["status"] == "pass"
+    assert evidence_doc["packages"]["auto-mas-demo"]["wheels"][0]["sha256"] == wheel_sha
 
 
 def test_collect_report_and_enforce_modes(catalog, project) -> None:

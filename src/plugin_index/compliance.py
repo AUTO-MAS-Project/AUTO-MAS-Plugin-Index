@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from packaging.tags import Tag
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
@@ -32,6 +33,13 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _VALID_MODES = frozenset({"off", "report", "enforce"})
 _VALID_ENFORCEMENTS = frozenset({"shadow", "enforce-new", "enforce-strict"})
+_TARGET_PY_MINOR = 12
+_CP3_RE = re.compile(r"^cp3(\d+)$")
+_LINUX_PLAT_RE = re.compile(
+    r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_(?:x86_64|aarch64)$"
+)
+_MACOS_PLAT_RE = re.compile(r"^macosx_\d+_\d+_(?:x86_64|arm64|universal2)$")
+_WINDOWS_PLATS = frozenset({"win_amd64", "win_arm64"})
 
 
 @dataclass(frozen=True)
@@ -194,6 +202,63 @@ def resolve_candidate_origin(policy: CompliancePolicy, entry: dict) -> Candidate
     return "community"
 
 
+def _is_supported_python_abi(tag: Tag) -> bool:
+    interp, abi = tag.interpreter, tag.abi
+    if interp in {"py3", "py312"} and abi == "none":
+        return True
+    if interp == f"cp3{_TARGET_PY_MINOR}" and abi in {f"cp3{_TARGET_PY_MINOR}", "abi3", "none"}:
+        return True
+    match = _CP3_RE.fullmatch(interp)
+    if match and int(match.group(1)) <= _TARGET_PY_MINOR and abi == "abi3":
+        return True
+    return False
+
+
+def _platform_os_family(plat: str) -> Literal["any", "win32", "linux", "darwin"] | None:
+    if plat == "any":
+        return "any"
+    if plat in _WINDOWS_PLATS:
+        return "win32"
+    if _LINUX_PLAT_RE.fullmatch(plat):
+        return "linux"
+    if _MACOS_PLAT_RE.fullmatch(plat):
+        return "darwin"
+    return None
+
+
+def wheel_targets_supported_platform(
+    filename: str, *, current_platform: str | None = None
+) -> tuple[bool, bool]:
+    """判断 wheel 是否面向受支持的 AUTO-MAS Python 3.12 目标平台，以及是否匹配当前 runner OS。"""
+    runner_os = current_platform or sys.platform
+    if runner_os.startswith("linux"):
+        runner_family = "linux"
+    elif runner_os == "win32":
+        runner_family = "win32"
+    elif runner_os == "darwin":
+        runner_family = "darwin"
+    else:
+        runner_family = runner_os
+
+    try:
+        _, _, _, tags = parse_wheel_filename(filename)
+    except ValueError:
+        return False, False
+
+    supported = False
+    matches_runner = False
+    for tag in tags:
+        if not _is_supported_python_abi(tag):
+            continue
+        family = _platform_os_family(tag.platform)
+        if family is None:
+            continue
+        supported = True
+        if family == "any" or family == runner_family:
+            matches_runner = True
+    return supported, matches_runner
+
+
 def select_target_wheels(payload: dict, entry: dict) -> list[WheelSpec]:
     """筛选目标版本全部未撤回的 bdist_wheel，并严格校验 PyPI 下载域与 SHA-256。"""
     files = payload.get("urls")
@@ -252,10 +317,17 @@ def download_verified_wheels(
         actual = hashlib.sha256(content).hexdigest()
         if actual != spec.sha256:
             raise ValueError(f"PyPI wheel SHA-256 mismatch for {spec.filename}")
-        target = dest_dir / spec.filename
+        target = (dest_dir / spec.filename).resolve()
         target.write_bytes(content)
         verified.append(VerifiedWheel(filename=spec.filename, sha256=actual, path=target))
     return verified
+
+
+def _resolve_executable(executable: Path) -> str:
+    raw = str(executable)
+    if executable.is_absolute() or "/" in raw or "\\" in raw or executable.exists():
+        return str(executable.resolve())
+    return raw
 
 
 def run_host_compliance_check(
@@ -269,14 +341,16 @@ def run_host_compliance_check(
     timeout: float = 180.0,
 ) -> dict:
     """调用固定提交宿主的 plugin_compliance_check.py 对实包 wheel 复跑并解析 JSON 报告。"""
-    script = host_repo / "scripts" / "plugin_compliance_check.py"
+    resolved_repo = host_repo.resolve()
+    resolved_python = _resolve_executable(host_python)
+    script = (resolved_repo / "scripts" / "plugin_compliance_check.py").resolve()
     if not script.is_file():
         raise ValueError(f"host compliance script not found: {script}")
     cmd = [
-        str(host_python),
+        resolved_python,
         "-B",
         str(script),
-        *(str(w.path) for w in wheels),
+        *(str(w.path.resolve()) for w in wheels),
         "--mode",
         "pr-ci",
         "--candidate-origin",
@@ -295,7 +369,7 @@ def run_host_compliance_check(
 
     proc = subprocess.run(
         cmd,
-        cwd=host_repo,
+        cwd=resolved_repo,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -315,39 +389,62 @@ def run_host_compliance_check(
     return report
 
 
-def evaluate_package(
+def _error_result(
     *,
-    policy: CompliancePolicy,
+    pkg_name: str,
+    plugin_name: str,
+    version: str,
+    origin: CandidateOrigin,
+    wheel_summary: tuple[dict[str, str], ...],
+    allow_summary: tuple[dict[str, str], ...],
+    error: str,
+) -> PackageComplianceResult:
+    return PackageComplianceResult(
+        package_name=pkg_name,
+        plugin_name=plugin_name,
+        version=version,
+        candidate_origin=origin,
+        status="error",
+        blocked=True,
+        tool_error=True,
+        wheels=wheel_summary,
+        allowlisted_artifacts=allow_summary,
+        blocking_rules=(),
+        findings_count=0,
+        findings=(),
+        error=error,
+    )
+
+
+def evaluate_package(
     payload: dict,
     entry: dict,
+    *,
+    policy: CompliancePolicy,
     host_repo: Path,
     host_python: Path | None = None,
     fetch=get_bytes,
     runner: Callable[..., dict] = run_host_compliance_check,
+    current_platform: str | None = None,
 ) -> PackageComplianceResult:
-    """对单个插件的目标版本全部未撤回 wheel 执行市场侧合规复跑。"""
+    """对单个插件的目标版本全部未撤回 wheel 逐份执行市场侧合规复跑并核验宿主 SHA。"""
     pkg_name = entry["package_name"]
     plugin_name = entry["plugin_name"]
     version = entry["version"]
     origin = resolve_candidate_origin(policy, entry)
-    python_bin = host_python or Path(sys.executable)
+    resolved_repo = host_repo.resolve()
+    python_bin = host_python if host_python is not None else Path(sys.executable)
 
     try:
         specs = select_target_wheels(payload, entry)
     except ValueError as exc:
-        return PackageComplianceResult(
-            package_name=pkg_name,
+        return _error_result(
+            pkg_name=pkg_name,
             plugin_name=plugin_name,
             version=version,
-            candidate_origin=origin,
-            status="error",
-            blocked=True,
-            tool_error=True,
-            wheels=(),
-            allowlisted_artifacts=(),
-            blocking_rules=(),
-            findings_count=0,
-            findings=(),
+            origin=origin,
+            wheel_summary=(),
+            allow_summary=(),
             error=str(exc),
         )
 
@@ -379,89 +476,124 @@ def evaluate_package(
     matched_allows = [allow_map[w.sha256] for w in specs if w.sha256 in allow_map]
     allow_summary = tuple({"sha256": a.sha256, "reason": a.reason} for a in matched_allows)
 
+    all_findings: list[dict] = []
+    any_blocked = False
     try:
         with tempfile.TemporaryDirectory(prefix="mas-market-check-") as temp_root:
             verified = download_verified_wheels(specs, Path(temp_root), fetch=fetch)
-            report = runner(
-                host_repo=host_repo,
-                host_python=python_bin,
-                wheels=verified,
-                candidate_origin=origin,
-                policy=policy,
-                allowlisted=matched_allows,
-            )
+            for wheel in verified:
+                wheel_allows = [allow_map[wheel.sha256]] if wheel.sha256 in allow_map else []
+                report = runner(
+                    host_repo=resolved_repo,
+                    host_python=python_bin,
+                    wheels=[wheel],
+                    candidate_origin=origin,
+                    policy=policy,
+                    allowlisted=wheel_allows,
+                )
+                if bool(report.get("tool_error", False)):
+                    return _error_result(
+                        pkg_name=pkg_name,
+                        plugin_name=plugin_name,
+                        version=version,
+                        origin=origin,
+                        wheel_summary=wheel_summary,
+                        allow_summary=allow_summary,
+                        error=f"host checker reported tool_error for {wheel.filename}",
+                    )
+                reported_commit = report.get("host_commit")
+                if reported_commit != policy.host_commit:
+                    return _error_result(
+                        pkg_name=pkg_name,
+                        plugin_name=plugin_name,
+                        version=version,
+                        origin=origin,
+                        wheel_summary=wheel_summary,
+                        allow_summary=allow_summary,
+                        error=(
+                            f"host checker commit mismatch: expected {policy.host_commit}, "
+                            f"got {reported_commit!r}"
+                        ),
+                    )
+                provenance = report.get("provenance")
+                reported_digests = {
+                    item.get("wheel_sha256")
+                    for item in (provenance if isinstance(provenance, list) else [])
+                    if isinstance(item, dict) and isinstance(item.get("wheel_sha256"), str)
+                }
+                if reported_digests != {wheel.sha256}:
+                    return _error_result(
+                        pkg_name=pkg_name,
+                        plugin_name=plugin_name,
+                        version=version,
+                        origin=origin,
+                        wheel_summary=wheel_summary,
+                        allow_summary=allow_summary,
+                        error=f"host checker provenance SHA-256 mismatch for {wheel.filename}",
+                    )
+
+                raw_findings = [
+                    item for item in (report.get("findings") or []) if isinstance(item, dict)
+                ]
+                is_supported_target, matches_runner = wheel_targets_supported_platform(
+                    wheel.filename, current_platform=current_platform
+                )
+                if is_supported_target and not matches_runner:
+                    filtered = [
+                        item
+                        for item in raw_findings
+                        if not (
+                            item.get("rule") == "BASE-S03"
+                            and item.get("category") == "WHEEL_TAG_INCOMPATIBLE"
+                        )
+                    ]
+                    wheel_blocked = policy.enforcement != "shadow" and any(
+                        not item.get("exempted", False)
+                        and item.get("severity") in {"BLOCKER", "ERROR"}
+                        for item in filtered
+                    )
+                    raw_findings = filtered
+                else:
+                    wheel_blocked = bool(report.get("blocked", False))
+
+                all_findings.extend(raw_findings)
+                any_blocked = any_blocked or wheel_blocked
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return PackageComplianceResult(
-            package_name=pkg_name,
+        return _error_result(
+            pkg_name=pkg_name,
             plugin_name=plugin_name,
             version=version,
-            candidate_origin=origin,
-            status="error",
-            blocked=True,
-            tool_error=True,
-            wheels=wheel_summary,
-            allowlisted_artifacts=allow_summary,
-            blocking_rules=(),
-            findings_count=0,
-            findings=(),
+            origin=origin,
+            wheel_summary=wheel_summary,
+            allow_summary=allow_summary,
             error=str(exc),
         )
 
-    tool_error = bool(report.get("tool_error", False))
-    provenance = report.get("provenance")
-    expected_digests = {w.sha256 for w in specs}
-    reported_digests = {
-        item.get("wheel_sha256")
-        for item in (provenance if isinstance(provenance, list) else [])
-        if isinstance(item, dict) and isinstance(item.get("wheel_sha256"), str)
-    }
-    if not tool_error and reported_digests != expected_digests:
-        return PackageComplianceResult(
-            package_name=pkg_name,
-            plugin_name=plugin_name,
-            version=version,
-            candidate_origin=origin,
-            status="error",
-            blocked=True,
-            tool_error=True,
-            wheels=wheel_summary,
-            allowlisted_artifacts=allow_summary,
-            blocking_rules=(),
-            findings_count=0,
-            findings=(),
-            error="host checker provenance SHA-256 mismatch",
-        )
-
-    raw_findings = report.get("findings")
-    findings = tuple(item for item in (raw_findings or []) if isinstance(item, dict))
-    blocked = bool(report.get("blocked", False))
     blocking_rules = tuple(
         sorted(
             {
                 str(item["rule"])
-                for item in findings
+                for item in all_findings
                 if isinstance(item.get("rule"), str)
                 and not item.get("exempted", False)
                 and item.get("severity") in {"BLOCKER", "ERROR"}
             }
         )
     )
-    status: Literal["pass", "fail", "error"] = (
-        "error" if tool_error else "fail" if blocked else "pass"
-    )
+    status: Literal["pass", "fail", "error"] = "fail" if any_blocked else "pass"
     return PackageComplianceResult(
         package_name=pkg_name,
         plugin_name=plugin_name,
         version=version,
         candidate_origin=origin,
         status=status,
-        blocked=blocked,
-        tool_error=tool_error,
+        blocked=any_blocked,
+        tool_error=False,
         wheels=wheel_summary,
         allowlisted_artifacts=allow_summary,
         blocking_rules=blocking_rules,
-        findings_count=len(findings),
-        findings=findings,
+        findings_count=len(all_findings),
+        findings=tuple(all_findings),
     )
 
 

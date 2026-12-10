@@ -377,8 +377,8 @@ def main() -> int:
                 compliance_evaluator = partial(
                     evaluate_package,
                     policy=compliance_policy,
-                    host_repo=args.host_repo,
-                    host_python=args.host_python,
+                    host_repo=args.host_repo.resolve(),
+                    host_python=args.host_python.resolve() if args.host_python else None,
                 )
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))

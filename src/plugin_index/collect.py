@@ -21,6 +21,7 @@ from .compliance import (
     PackageComplianceResult,
     abspath_no_symlink,
     build_evidence_document,
+    build_not_run_evidence_document,
     evaluate_package,
 )
 from .http import get_json
@@ -300,6 +301,7 @@ def collect(
             evidence_out.clear()
             evidence_out.update(evidence)
         report["compliance"] = {
+            "status": evidence["status"],
             **evidence["summary"],
             "mode": compliance_policy.mode,
             "enforcement": compliance_policy.enforcement,
@@ -350,6 +352,11 @@ def main() -> int:
         default=Path("compliance-evidence.json"),
         help="市场合规复跑证据输出路径",
     )
+    parser.add_argument(
+        "--compliance-prepare-error",
+        default="",
+        help="记录上游宿主检出或环境准备失败原因（report 模式降级为未运行，enforce 模式阻断发布）",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
@@ -360,6 +367,8 @@ def main() -> int:
         blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
         compliance_policy: CompliancePolicy | None = None
         compliance_evaluator = None
+        compliance_not_run_policy: CompliancePolicy | None = None
+        compliance_not_run_reason: str | None = None
         if args.compliance_config.is_file():
             compliance_policy = CompliancePolicy.from_config(
                 json.loads(args.compliance_config.read_text(encoding="utf-8"))
@@ -369,12 +378,36 @@ def main() -> int:
         elif args.compliance_mode and args.compliance_mode != "off":
             raise ValueError(f"compliance config not found: {args.compliance_config}")
         if compliance_policy is not None and compliance_policy.mode != "off":
-            if args.host_repo is None:
+            prepare_error = args.compliance_prepare_error.strip() or None
+            if prepare_error is None and args.host_repo is None:
                 if args.compliance_mode in {"report", "enforce"}:
-                    raise ValueError("--host-repo is required when compliance mode is active")
-                log.info("Skipping compliance check because --host-repo was not provided")
+                    prepare_error = "--host-repo is required when compliance mode is active"
+                else:
+                    log.info("Skipping compliance check because --host-repo was not provided")
+                    compliance_policy = None
+            elif prepare_error is None and args.host_repo is not None:
+                host_repo_abs = Path(os.path.abspath(args.host_repo))
+                host_script = host_repo_abs / "scripts" / "plugin_compliance_check.py"
+                if not host_script.is_file():
+                    prepare_error = f"host compliance script not found: {host_script}"
+                elif args.host_python is not None:
+                    raw_py = str(args.host_python)
+                    if args.host_python.is_absolute() or "/" in raw_py or "\\" in raw_py:
+                        host_py_abs = Path(abspath_no_symlink(args.host_python))
+                        if not host_py_abs.is_file():
+                            prepare_error = f"host python not found: {host_py_abs}"
+            if prepare_error is not None and compliance_policy is not None:
+                if compliance_policy.mode == "enforce":
+                    raise ValueError(f"compliance host preparation failed: {prepare_error}")
+                log.warning(
+                    "Compliance host preparation failed in report mode; continuing catalog "
+                    "refresh with compliance marked not_run: %s",
+                    prepare_error,
+                )
+                compliance_not_run_policy = compliance_policy
+                compliance_not_run_reason = prepare_error
                 compliance_policy = None
-            else:
+            elif compliance_policy is not None and args.host_repo is not None:
                 compliance_evaluator = partial(
                     evaluate_package,
                     policy=compliance_policy,
@@ -416,6 +449,23 @@ def main() -> int:
             compliance_evaluator=compliance_evaluator,
             evidence_out=evidence_doc,
         )
+        if compliance_not_run_policy is not None and compliance_not_run_reason is not None:
+            not_run = build_not_run_evidence_document(
+                compliance_not_run_policy,
+                catalog_revision=document["revision"],
+                reason=compliance_not_run_reason,
+            )
+            evidence_doc.clear()
+            evidence_doc.update(not_run)
+            report["compliance"] = {
+                "status": "not_run",
+                "reason": compliance_not_run_reason,
+                **not_run["summary"],
+                "mode": compliance_not_run_policy.mode,
+                "enforcement": compliance_not_run_policy.enforcement,
+                "host_commit": compliance_not_run_policy.host_commit,
+            }
+            report["compliance_rejected"] = []
         if source_revision is not None:
             report["source_revision"] = source_revision
             report["changed"] = document["revision"] != source_revision

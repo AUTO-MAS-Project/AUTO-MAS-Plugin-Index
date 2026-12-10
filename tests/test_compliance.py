@@ -27,7 +27,7 @@ from plugin_index.compliance import (
     select_target_wheels,
 )
 
-HOST_SHA = "febbb1ec96ac9c8f337d12208c05248e44785da4"
+HOST_SHA = "4d0e20ced854af39d15a40a01609bf9e18e57f2b"
 SAMPLE_SHA = "a" * 64
 SAMPLE_SHA_2 = "b" * 64
 
@@ -280,6 +280,13 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
     assert resolve_wheel_target_platforms(
         "auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_17_aarch64.whl"
     ) == ("linux_aarch64",)
+    assert resolve_wheel_target_platforms(
+        "auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+    ) == ("linux_x86_64",)
+    assert (
+        resolve_wheel_target_platforms("auto_mas_demo-1.0.0-cp312-cp312-manylinux_2_31_x86_64.whl")
+        == ()
+    )
     assert resolve_wheel_target_platforms(
         "auto_mas_demo-1.0.0-cp312-cp312-macosx_11_0_universal2.whl"
     ) == ("macosx_x86_64", "macosx_arm64")
@@ -557,10 +564,108 @@ def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
     report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))
     evidence_doc = json.loads((tmp_path / "out/evidence.json").read_text(encoding="utf-8"))
     assert len(catalog_doc["plugins"]) == 1
+    assert report_doc["compliance"]["status"] == "completed"
     assert report_doc["compliance"]["passed"] == 1
+    assert evidence_doc["status"] == "completed"
     assert evidence_doc["host_commit"] == HOST_SHA
     assert evidence_doc["packages"]["auto-mas-demo"]["status"] == "pass"
+    assert evidence_doc["packages"]["auto-mas-demo"]["checked_targets"] == [
+        "win_amd64",
+        "linux_x86_64",
+    ]
     assert evidence_doc["packages"]["auto-mas-demo"]["wheels"][0]["sha256"] == wheel_sha
+
+
+@pytest.mark.parametrize(
+    ("mode", "extra_args"),
+    [
+        ("report", ["--compliance-prepare-error", "failed to checkout fixed host commit"]),
+        ("report", ["--host-repo", "missing-host"]),
+        ("enforce", ["--compliance-prepare-error", "failed to sync host compliance environment"]),
+        ("enforce", ["--host-repo", "missing-host"]),
+    ],
+)
+def test_cli_host_prepare_failure_report_continues_and_enforce_blocks(
+    project, tmp_path: Path, monkeypatch, mode: str, extra_args: list[str]
+) -> None:
+    """宿主准备失败时：report 模式记为 not_run（0 通过）并继续刷新目录，enforce 模式阻断发布。"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "packages.json").write_text('["auto-mas-demo"]', encoding="utf-8")
+    (tmp_path / "blacklist.json").write_text(
+        '{"packages": [], "pypi_users": [], "pypi_organizations": []}', encoding="utf-8"
+    )
+    (tmp_path / "compliance.json").write_text(
+        json.dumps(
+            {
+                "host_repository": "AUTO-MAS-Project/AUTO-MAS",
+                "host_commit": HOST_SHA,
+                "mode": mode,
+                "enforcement": "enforce-new",
+                "release_mode": False,
+                "official_organizations": ["auto-mas"],
+                "official_packages": [],
+                "allow_artifacts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pkg_payload = deepcopy(project)
+
+    def fake_urlopen(request, *, timeout):
+        url = request.full_url
+        headers = Message()
+        if url == "https://pypi.org/simple/":
+            headers["Content-Type"] = "application/vnd.pypi.simple.v1+json"
+            return addinfourl(BytesIO(b'{"projects": []}'), headers, url, 200)
+        if url.startswith("https://pypi.org/pypi/"):
+            headers["Content-Type"] = "application/json"
+            return addinfourl(BytesIO(json.dumps(pkg_payload).encode("utf-8")), headers, url, 200)
+        raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr(http_mod, "urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plugin-index",
+            "--packages",
+            "packages.json",
+            "--blacklist",
+            "blacklist.json",
+            "--compliance-config",
+            "compliance.json",
+            "--compliance-mode",
+            mode,
+            *extra_args,
+            "--output",
+            "out/plugins.json",
+            "--report",
+            "out/report.json",
+            "--compliance-output",
+            "out/evidence.json",
+        ],
+    )
+
+    rc = main()
+    report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))
+    if mode == "report":
+        assert rc == 0
+        catalog_doc = json.loads((tmp_path / "out/plugins.json").read_text(encoding="utf-8"))
+        evidence_doc = json.loads((tmp_path / "out/evidence.json").read_text(encoding="utf-8"))
+        assert len(catalog_doc["plugins"]) == 1
+        assert report_doc["compliance"]["status"] == "not_run"
+        assert report_doc["compliance"]["passed"] == 0
+        assert report_doc["compliance"]["reason"]
+        assert evidence_doc["status"] == "not_run"
+        assert evidence_doc["summary"]["passed"] == 0
+        assert evidence_doc["packages"] == {}
+    else:
+        assert rc == 1
+        assert report_doc["changed"] is False
+        assert "preparation failed" in report_doc["error"]
+        assert not (tmp_path / "out/plugins.json").exists()
+        assert not (tmp_path / "out/evidence.json").exists()
 
 
 def test_collect_report_and_enforce_modes(catalog, project) -> None:

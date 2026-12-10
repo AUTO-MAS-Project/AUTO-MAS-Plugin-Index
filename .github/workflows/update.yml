@@ -56,7 +56,9 @@ jobs:
               fh.write(f"mode={mode}\n")
           PY
       - name: 检出固定提交的宿主合规检查器
+        id: host_checkout
         if: steps.compliance.outputs.mode != 'off'
+        continue-on-error: ${{ steps.compliance.outputs.mode == 'report' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: ${{ steps.compliance.outputs.host_repository }}
@@ -64,7 +66,9 @@ jobs:
           path: .compliance-host
           persist-credentials: false
       - name: 准备宿主合规检查环境
-        if: steps.compliance.outputs.mode != 'off'
+        id: host_setup
+        if: steps.compliance.outputs.mode != 'off' && steps.host_checkout.outcome == 'success'
+        continue-on-error: ${{ steps.compliance.outputs.mode == 'report' }}
         run: uv sync --locked --project .compliance-host
       - name: 采集插件目录
         env:
@@ -74,18 +78,34 @@ jobs:
           PUBLISH: ${{ inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '' }}
           AUTOMAS_ICON_TOKEN: ${{ (inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '') && (secrets.AUTOMAS_ICON_TOKEN || secrets.AUTOMAS_TOKEN) || '' }}
           COMPLIANCE_MODE: ${{ steps.compliance.outputs.mode }}
+          HOST_CHECKOUT_OUTCOME: ${{ steps.host_checkout.outcome }}
+          HOST_SETUP_OUTCOME: ${{ steps.host_setup.outcome }}
         run: |
           args=()
           if [ "$PUBLISH" = 'true' ]; then args+=(--publish-icons); fi
           if [ "$REBUILD" = 'true' ]; then args+=(--rebuild); fi
           if [ "$DISCOVER" = 'true' ]; then args+=(--discover); fi
           if [ "$COMPLIANCE_MODE" != 'off' ]; then
-            args+=(
-              --compliance-mode "$COMPLIANCE_MODE"
-              --host-repo .compliance-host
-              --host-python .compliance-host/.venv/bin/python
-              --compliance-output compliance-evidence.json
-            )
+            if [ "$HOST_CHECKOUT_OUTCOME" != 'success' ]; then
+              args+=(
+                --compliance-mode "$COMPLIANCE_MODE"
+                --compliance-prepare-error "failed to checkout fixed host commit"
+                --compliance-output compliance-evidence.json
+              )
+            elif [ "$HOST_SETUP_OUTCOME" != 'success' ]; then
+              args+=(
+                --compliance-mode "$COMPLIANCE_MODE"
+                --compliance-prepare-error "failed to sync host compliance environment"
+                --compliance-output compliance-evidence.json
+              )
+            else
+              args+=(
+                --compliance-mode "$COMPLIANCE_MODE"
+                --host-repo .compliance-host
+                --host-python .compliance-host/.venv/bin/python
+                --compliance-output compliance-evidence.json
+              )
+            fi
           else
             args+=(--compliance-mode off)
           fi

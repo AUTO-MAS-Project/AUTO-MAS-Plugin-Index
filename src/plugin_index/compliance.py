@@ -36,6 +36,8 @@ _VALID_MODES = frozenset({"off", "report", "enforce"})
 _VALID_ENFORCEMENTS = frozenset({"shadow", "enforce-new", "enforce-strict"})
 TARGET_PYTHON_VERSION = "3.12"
 _TARGET_PY_VERSION = (3, 12)
+_LINUX_GLIBC_MAX_MINOR = 28
+_MACOS_MAX_VERSION = (13, 0)
 _PURE_WHEEL_TARGETS: tuple[str, ...] = ("win_amd64", "linux_x86_64")
 _ALL_TARGETS: tuple[str, ...] = (
     "win_amd64",
@@ -52,16 +54,16 @@ def _target_platforms(target: str) -> list[str]:
         return [target]
     if target in {"linux_x86_64", "linux_aarch64"}:
         arch = target.removeprefix("linux_")
-        plats = [f"manylinux_2_{minor}_{arch}" for minor in range(42, 4, -1)]
+        plats = [f"manylinux_2_{minor}_{arch}" for minor in range(_LINUX_GLIBC_MAX_MINOR, 4, -1)]
         plats.append(f"manylinux2014_{arch}")
         if arch == "x86_64":
             plats.extend([f"manylinux2010_{arch}", f"manylinux1_{arch}"])
         plats.append(f"linux_{arch}")
         return plats
     if target == "macosx_x86_64":
-        return list(mac_platforms((26, 0), "x86_64"))
+        return list(mac_platforms(_MACOS_MAX_VERSION, "x86_64"))
     if target == "macosx_arm64":
-        return list(mac_platforms((26, 0), "arm64"))
+        return list(mac_platforms(_MACOS_MAX_VERSION, "arm64"))
     return []
 
 
@@ -216,6 +218,7 @@ class PackageComplianceResult:
     blocking_rules: tuple[str, ...]
     findings_count: int
     findings: tuple[dict, ...]
+    checked_targets: tuple[str, ...] = ()
     error: str | None = None
 
     def to_evidence_entry(self) -> dict:
@@ -226,6 +229,7 @@ class PackageComplianceResult:
             "status": self.status,
             "blocked": self.blocked,
             "tool_error": self.tool_error,
+            "checked_targets": list(self.checked_targets),
             "wheels": list(self.wheels),
             "allowlisted_artifacts": list(self.allowlisted_artifacts),
             "findings_count": self.findings_count,
@@ -409,6 +413,7 @@ def _error_result(
     wheel_summary: tuple[dict[str, str], ...],
     allow_summary: tuple[dict[str, str], ...],
     error: str,
+    checked_targets: tuple[str, ...] = (),
 ) -> PackageComplianceResult:
     return PackageComplianceResult(
         package_name=pkg_name,
@@ -423,6 +428,7 @@ def _error_result(
         blocking_rules=(),
         findings_count=0,
         findings=(),
+        checked_targets=checked_targets,
         error=error,
     )
 
@@ -488,6 +494,7 @@ def evaluate_package(
 
     all_findings: list[dict] = []
     seen_finding_keys: set[tuple] = set()
+    checked_targets: list[str] = []
     any_blocked = False
     try:
         with tempfile.TemporaryDirectory(prefix="mas-market-check-") as temp_root:
@@ -496,6 +503,8 @@ def evaluate_package(
                 wheel_allows = [allow_map[wheel.sha256]] if wheel.sha256 in allow_map else []
                 targets = resolve_wheel_target_platforms(wheel.filename) or ("linux_x86_64",)
                 for target_platform in targets:
+                    if target_platform not in checked_targets:
+                        checked_targets.append(target_platform)
                     report = runner(
                         host_repo=repo_path,
                         host_python=python_bin,
@@ -513,6 +522,7 @@ def evaluate_package(
                             origin=origin,
                             wheel_summary=wheel_summary,
                             allow_summary=allow_summary,
+                            checked_targets=tuple(checked_targets),
                             error=(
                                 f"host checker reported tool_error for {wheel.filename} "
                                 f"({target_platform})"
@@ -527,6 +537,7 @@ def evaluate_package(
                             origin=origin,
                             wheel_summary=wheel_summary,
                             allow_summary=allow_summary,
+                            checked_targets=tuple(checked_targets),
                             error=(
                                 f"host checker commit mismatch: expected {policy.host_commit}, "
                                 f"got {reported_commit!r}"
@@ -546,6 +557,7 @@ def evaluate_package(
                             origin=origin,
                             wheel_summary=wheel_summary,
                             allow_summary=allow_summary,
+                            checked_targets=tuple(checked_targets),
                             error=f"host checker provenance SHA-256 mismatch for {wheel.filename}",
                         )
 
@@ -574,6 +586,7 @@ def evaluate_package(
             origin=origin,
             wheel_summary=wheel_summary,
             allow_summary=allow_summary,
+            checked_targets=tuple(checked_targets),
             error=str(exc),
         )
 
@@ -602,6 +615,7 @@ def evaluate_package(
         blocking_rules=blocking_rules,
         findings_count=len(all_findings),
         findings=tuple(all_findings),
+        checked_targets=tuple(checked_targets),
     )
 
 
@@ -620,6 +634,7 @@ def build_evidence_document(
     }
     return {
         "schema_version": 1,
+        "status": "completed",
         "generated_at": stamp.isoformat(),
         "catalog_revision": catalog_revision,
         "host_repository": policy.host_repository,
@@ -634,4 +649,34 @@ def build_evidence_document(
             "errors": sum(1 for item in results if item.status == "error"),
         },
         "packages": packages,
+    }
+
+
+def build_not_run_evidence_document(
+    policy: CompliancePolicy,
+    *,
+    catalog_revision: str,
+    reason: str,
+    generated_at: datetime | None = None,
+) -> dict:
+    """生成合规检查未运行（宿主准备失败等）时的观察证据，绝不将任何包记为通过。"""
+    stamp = generated_at or datetime.now(UTC)
+    return {
+        "schema_version": 1,
+        "status": "not_run",
+        "reason": reason,
+        "generated_at": stamp.isoformat(),
+        "catalog_revision": catalog_revision,
+        "host_repository": policy.host_repository,
+        "host_commit": policy.host_commit,
+        "mode": policy.mode,
+        "enforcement": policy.enforcement,
+        "release_mode": policy.release_mode,
+        "summary": {
+            "checked": 0,
+            "passed": 0,
+            "failed": 0,
+            "errors": 0,
+        },
+        "packages": {},
     }

@@ -27,7 +27,7 @@ from plugin_index.compliance import (
     select_target_wheels,
 )
 
-HOST_SHA = "19cc529bf83cc246e10fe0cc8eaabe8f7bbe947d"
+HOST_SHA = "febbb1ec96ac9c8f337d12208c05248e44785da4"
 SAMPLE_SHA = "a" * 64
 SAMPLE_SHA_2 = "b" * 64
 
@@ -270,6 +270,10 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
         "win_amd64",
         "linux_x86_64",
     )
+    assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-py311-none-any.whl") == (
+        "win_amd64",
+        "linux_x86_64",
+    )
     assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-py3-none-win_amd64.whl") == (
         "win_amd64",
     )
@@ -279,6 +283,7 @@ def test_multi_wheel_checked_individually_and_cross_os_platform_tags(tmp_path: P
     assert resolve_wheel_target_platforms(
         "auto_mas_demo-1.0.0-cp312-cp312-macosx_11_0_universal2.whl"
     ) == ("macosx_x86_64", "macosx_arm64")
+    assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-cp311-cp311-win_amd64.whl") == ()
     assert resolve_wheel_target_platforms("auto_mas_demo-1.0.0-cp311-cp311-win32.whl") == ()
 
     win_bytes = b"win-wheel"

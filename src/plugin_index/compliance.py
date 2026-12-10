@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from packaging.tags import Tag
+from packaging.tags import Tag, compatible_tags, cpython_tags, mac_platforms
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 
@@ -35,20 +35,7 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _VALID_MODES = frozenset({"off", "report", "enforce"})
 _VALID_ENFORCEMENTS = frozenset({"shadow", "enforce-new", "enforce-strict"})
 TARGET_PYTHON_VERSION = "3.12"
-_TARGET_PY_MINOR = 12
-_CP3_RE = re.compile(r"^cp3(\d+)$")
-_LINUX_ARCH_PATTERNS: dict[str, re.Pattern[str]] = {
-    "linux_x86_64": re.compile(
-        r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_x86_64$"
-    ),
-    "linux_aarch64": re.compile(
-        r"^(?:linux|manylinux_\d+_\d+|manylinux\d{4}|musllinux_\d+_\d+)_aarch64$"
-    ),
-}
-_MACOS_ARCH_PATTERNS: dict[str, re.Pattern[str]] = {
-    "macosx_x86_64": re.compile(r"^macosx_\d+_\d+_(?:x86_64|universal2)$"),
-    "macosx_arm64": re.compile(r"^macosx_\d+_\d+_(?:arm64|universal2)$"),
-}
+_TARGET_PY_VERSION = (3, 12)
 _PURE_WHEEL_TARGETS: tuple[str, ...] = ("win_amd64", "linux_x86_64")
 _ALL_TARGETS: tuple[str, ...] = (
     "win_amd64",
@@ -57,6 +44,46 @@ _ALL_TARGETS: tuple[str, ...] = (
     "linux_aarch64",
     "macosx_x86_64",
     "macosx_arm64",
+)
+
+
+def _target_platforms(target: str) -> list[str]:
+    if target in {"win_amd64", "win_arm64"}:
+        return [target]
+    if target in {"linux_x86_64", "linux_aarch64"}:
+        arch = target.removeprefix("linux_")
+        plats = [f"manylinux_2_{minor}_{arch}" for minor in range(42, 4, -1)]
+        plats.append(f"manylinux2014_{arch}")
+        if arch == "x86_64":
+            plats.extend([f"manylinux2010_{arch}", f"manylinux1_{arch}"])
+        plats.append(f"linux_{arch}")
+        return plats
+    if target == "macosx_x86_64":
+        return list(mac_platforms((26, 0), "x86_64"))
+    if target == "macosx_arm64":
+        return list(mac_platforms((26, 0), "arm64"))
+    return []
+
+
+_TARGET_TAG_SETS: dict[str, frozenset[Tag]] = {
+    target: frozenset(
+        [
+            *cpython_tags(
+                python_version=_TARGET_PY_VERSION,
+                abis=[f"cp{_TARGET_PY_VERSION[0]}{_TARGET_PY_VERSION[1]}"],
+                platforms=_target_platforms(target),
+            ),
+            *compatible_tags(
+                python_version=_TARGET_PY_VERSION,
+                interpreter=f"cp{_TARGET_PY_VERSION[0]}{_TARGET_PY_VERSION[1]}",
+                platforms=_target_platforms(target),
+            ),
+        ]
+    )
+    for target in _ALL_TARGETS
+}
+_PURE_ANY_TAGS: frozenset[Tag] = frozenset(
+    tag for tag in _TARGET_TAG_SETS["linux_x86_64"] if tag.platform == "any"
 )
 
 
@@ -220,45 +247,20 @@ def resolve_candidate_origin(policy: CompliancePolicy, entry: dict) -> Candidate
     return "community"
 
 
-def _is_supported_python_abi(tag: Tag) -> bool:
-    interp, abi = tag.interpreter, tag.abi
-    if interp in {"py3", f"py3{_TARGET_PY_MINOR}"} and abi == "none":
-        return True
-    if interp == f"cp3{_TARGET_PY_MINOR}" and abi in {f"cp3{_TARGET_PY_MINOR}", "abi3", "none"}:
-        return True
-    match = _CP3_RE.fullmatch(interp)
-    if match and int(match.group(1)) <= _TARGET_PY_MINOR and abi == "abi3":
-        return True
-    return False
-
-
-def _platform_targets_for_tag(plat: str) -> tuple[str, ...]:
-    if plat == "any":
-        return _PURE_WHEEL_TARGETS
-    if plat in {"win_amd64", "win_arm64"}:
-        return (plat,)
-    matched: list[str] = []
-    for target, pattern in _LINUX_ARCH_PATTERNS.items():
-        if pattern.fullmatch(plat):
-            matched.append(target)
-    for target, pattern in _MACOS_ARCH_PATTERNS.items():
-        if pattern.fullmatch(plat):
-            matched.append(target)
-    return tuple(matched)
-
-
 def resolve_wheel_target_platforms(filename: str) -> tuple[str, ...]:
-    """解析单个 wheel 面向的受支持目标 (OS, 架构) 列表；无匹配时返回空元组交由宿主阻断。"""
+    """用 packaging.tags 解析 wheel 受支持目标 (OS, 架构)；无匹配返回空元组由宿主阻断。"""
     try:
         _, _, _, tags = parse_wheel_filename(filename)
     except ValueError:
         return ()
 
+    tag_set = frozenset(tags)
     targets: set[str] = set()
-    for tag in tags:
-        if not _is_supported_python_abi(tag):
-            continue
-        targets.update(_platform_targets_for_tag(tag.platform))
+    if tag_set & _PURE_ANY_TAGS:
+        targets.update(_PURE_WHEEL_TARGETS)
+    for target in _ALL_TARGETS:
+        if any(tag.platform != "any" and tag in _TARGET_TAG_SETS[target] for tag in tag_set):
+            targets.add(target)
     return tuple(target for target in _ALL_TARGETS if target in targets)
 
 

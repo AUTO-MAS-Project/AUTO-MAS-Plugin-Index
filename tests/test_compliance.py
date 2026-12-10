@@ -27,7 +27,7 @@ from plugin_index.compliance import (
     select_target_wheels,
 )
 
-HOST_SHA = "4d0e20ced854af39d15a40a01609bf9e18e57f2b"
+HOST_SHA = "4ee4d398e5191553e67ac9e3c9d6aad53d9e2d2a"
 SAMPLE_SHA = "a" * 64
 SAMPLE_SHA_2 = "b" * 64
 
@@ -577,18 +577,24 @@ def test_cli_preview_with_relative_host_paths_produces_catalog_and_evidence(
 
 
 @pytest.mark.parametrize(
-    ("mode", "extra_args"),
+    ("mode", "pass_cli_mode", "extra_args"),
     [
-        ("report", ["--compliance-prepare-error", "failed to checkout fixed host commit"]),
-        ("report", ["--host-repo", "missing-host"]),
-        ("enforce", ["--compliance-prepare-error", "failed to sync host compliance environment"]),
-        ("enforce", ["--host-repo", "missing-host"]),
+        ("report", True, ["--compliance-prepare-error", "failed to checkout fixed host commit"]),
+        ("report", True, ["--host-repo", "missing-host"]),
+        ("report", False, []),
+        (
+            "enforce",
+            True,
+            ["--compliance-prepare-error", "failed to sync host compliance environment"],
+        ),
+        ("enforce", True, ["--host-repo", "missing-host"]),
+        ("enforce", False, []),
     ],
 )
 def test_cli_host_prepare_failure_report_continues_and_enforce_blocks(
-    project, tmp_path: Path, monkeypatch, mode: str, extra_args: list[str]
+    project, tmp_path: Path, monkeypatch, mode: str, pass_cli_mode: bool, extra_args: list[str]
 ) -> None:
-    """宿主准备失败时：report 模式记为 not_run（0 通过）并继续刷新目录，enforce 模式阻断发布。"""
+    """宿主准备失败时：无论模式来自配置还是参数，report 记 not_run 并刷新目录，enforce 阻断发布。"""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "packages.json").write_text('["auto-mas-demo"]', encoding="utf-8")
     (tmp_path / "blacklist.json").write_text(
@@ -624,28 +630,24 @@ def test_cli_host_prepare_failure_report_continues_and_enforce_blocks(
         raise AssertionError(f"unexpected URL: {url}")
 
     monkeypatch.setattr(http_mod, "urlopen", fake_urlopen)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "plugin-index",
-            "--packages",
-            "packages.json",
-            "--blacklist",
-            "blacklist.json",
-            "--compliance-config",
-            "compliance.json",
-            "--compliance-mode",
-            mode,
-            *extra_args,
-            "--output",
-            "out/plugins.json",
-            "--report",
-            "out/report.json",
-            "--compliance-output",
-            "out/evidence.json",
-        ],
-    )
+    cli_args = [
+        "plugin-index",
+        "--packages",
+        "packages.json",
+        "--blacklist",
+        "blacklist.json",
+        "--compliance-config",
+        "compliance.json",
+        *(["--compliance-mode", mode] if pass_cli_mode else []),
+        *extra_args,
+        "--output",
+        "out/plugins.json",
+        "--report",
+        "out/report.json",
+        "--compliance-output",
+        "out/evidence.json",
+    ]
+    monkeypatch.setattr(sys, "argv", cli_args)
 
     rc = main()
     report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))

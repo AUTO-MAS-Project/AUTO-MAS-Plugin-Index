@@ -380,11 +380,7 @@ def main() -> int:
         if compliance_policy is not None and compliance_policy.mode != "off":
             prepare_error = args.compliance_prepare_error.strip() or None
             if prepare_error is None and args.host_repo is None:
-                if args.compliance_mode in {"report", "enforce"}:
-                    prepare_error = "--host-repo is required when compliance mode is active"
-                else:
-                    log.info("Skipping compliance check because --host-repo was not provided")
-                    compliance_policy = None
+                prepare_error = "--host-repo is required when compliance mode is active"
             elif prepare_error is None and args.host_repo is not None:
                 host_repo_abs = Path(os.path.abspath(args.host_repo))
                 host_script = host_repo_abs / "scripts" / "plugin_compliance_check.py"

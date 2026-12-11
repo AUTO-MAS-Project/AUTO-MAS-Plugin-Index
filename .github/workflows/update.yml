@@ -145,7 +145,7 @@ jobs:
           args=()
           revision=$(jq -r '.source_revision // empty' collect-report.json)
           if [ -n "$revision" ]; then args+=(--replace-revision "$revision"); fi
-          uv run plugin-index-publish "${args[@]}" --change-note "GitHub Actions run $GITHUB_RUN_ID"
+          uv run plugin-index-publish --report collect-report.json "${args[@]}" --change-note "GitHub Actions run $GITHUB_RUN_ID"
       - name: 写入执行结果
         if: always()
         env:

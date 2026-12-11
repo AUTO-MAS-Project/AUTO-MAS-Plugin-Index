@@ -117,6 +117,7 @@ uv run plugin-index
 ```text
 uv run plugin-index-publish
     [--source <PATH>]
+    [--report <PATH>]
     [--base-url <URL>]
     [--file-id <ID>]
     [--public-url <URL>]
@@ -126,6 +127,7 @@ uv run plugin-index-publish
 ```
 
 - `--source <PATH>`：指定要上传的本地目录 JSON，默认为 `api/v1/plugins.json`。如果采集时使用了 `--output`，发布时传入对应路径。
+- `--report <PATH>`：指定与待发目录配套的采集报告 JSON，默认为 `collect-report.json`。发布器会核对 `catalog_revision` 与待发目录一致，并拒绝缺少证明、摘要不匹配或带有 `compliance_preview_only`（`enforce` 预览）标记的目录。
 - `--base-url <URL>`：指定数据站的 HTTPS 源地址。省略时读取 `AUTOMAS_BASE_URL`，未设置时使用 `https://data.auto-mas.top`。
 - `--file-id <ID>`：指定数据站文件 ID，须为正整数。省略时读取 `AUTOMAS_FILE_ID`，发布时须通过其中一种方式提供。
 - `--public-url <URL>`：指定目标文件的固定公开下载地址，须与 `--base-url` 同源。省略时读取 `AUTOMAS_PUBLIC_URL`，发布时须通过其中一种方式提供。

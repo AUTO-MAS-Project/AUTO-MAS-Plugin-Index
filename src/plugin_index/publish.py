@@ -237,6 +237,27 @@ def _matches(public_url: str, expected: dict, get, replace_revision: str | None 
     return validate_catalog(current)["revision"] == expected["revision"]
 
 
+def validate_publish_report(report: object, expected: dict) -> None:
+    """发布前校验采集报告与待发目录摘要一致，且不放行合规预览目录或异常报告。"""
+    if not isinstance(report, dict):
+        raise PublishError("collect report must be a JSON object")
+    if report.get("error"):
+        raise PublishError("collect report recorded an error; refusing to publish")
+    if report.get("requires_rebuild") is True:
+        raise PublishError("collect report requires rebuild before publishing")
+    if report.get("compliance_preview_only") is True:
+        raise PublishError(
+            "catalog is marked compliance_preview_only (enforce preview); refusing to publish"
+        )
+    compliance = report.get("compliance")
+    if isinstance(compliance, dict) and compliance.get("mode") == "enforce":
+        raise PublishError("catalog was generated in enforce preview mode; refusing to publish")
+    if report.get("catalog_revision") != expected["revision"]:
+        raise PublishError(
+            "collect report catalog_revision does not match plugins.json; refusing to publish"
+        )
+
+
 def publish(
     content: bytes,
     *,
@@ -246,17 +267,23 @@ def publish(
     base_url: str = DEFAULT_BASE_URL,
     change_note: str = "AUTO-MAS plugin catalog",
     replace_revision: str | None = None,
-    get=get_json,
-    upload=_upload,
-    sleep=time.sleep,
+    report: dict | None = None,
+    get=None,
+    upload=None,
+    sleep=None,
 ) -> dict:
     """公开内容一致时跳过上传，否则只提交一次新版本并核对公开下载内容。"""
+    get = get_json if get is None else get
+    upload = _upload if upload is None else upload
+    sleep = time.sleep if sleep is None else sleep
     base_url = validate_target(base_url, public_url, file_id)
     if not token.strip() or "\r" in token or "\n" in token:
         raise PublishError("set the AUTOMAS_TOKEN Actions secret to a data-center Access Key")
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
     expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
+    if report is not None:
+        validate_publish_report(report, expected)
     if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
         validate_icon_target(base_url, public_url)
     if _matches(public_url, expected, get, replace_revision):
@@ -321,6 +348,7 @@ def main() -> int:
     """读取上传配置并发布本轮生成文件，失败时保留本地结果供重试。"""
     parser = argparse.ArgumentParser(description="Synchronize plugins.json to data.auto-mas.top")
     parser.add_argument("--source", type=Path, default=Path("api/v1/plugins.json"))
+    parser.add_argument("--report", type=Path, default=Path("collect-report.json"))
     parser.add_argument(
         "--base-url", default=os.environ.get("AUTOMAS_BASE_URL") or DEFAULT_BASE_URL
     )
@@ -335,6 +363,12 @@ def main() -> int:
             raise PublishError(
                 "set the AUTOMAS_FILE_ID and AUTOMAS_PUBLIC_URL repository variables"
             )
+        if not args.report.is_file():
+            raise PublishError(f"collect report not found: {args.report}")
+        try:
+            report_doc = json.loads(args.report.read_text(encoding="utf-8-sig"))
+        except ValueError as exc:
+            raise PublishError(f"collect report is not valid JSON: {exc}") from None
         result = publish(
             args.source.read_bytes(),
             file_id=args.file_id,
@@ -343,6 +377,7 @@ def main() -> int:
             base_url=args.base_url,
             change_note=args.change_note,
             replace_revision=args.replace_revision,
+            report=report_doc,
         )
     except (OSError, ValueError, TypeError) as exc:
         # Exception text from socket/TLS implementations could contain request

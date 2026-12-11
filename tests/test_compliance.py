@@ -809,3 +809,172 @@ def test_enforce_mode_is_preview_only_in_cli_and_workflow(tmp_path: Path, monkey
     assert 'if mode == "enforce" and operation != "preview":' in workflow_text
     assert "steps.compliance.outputs.mode != 'enforce'" in workflow_text
     assert ".compliance_preview_only == true" in workflow_text
+
+
+def test_publisher_allows_report_catalog_and_blocks_enforce_preview_and_unverified(
+    project, tmp_path: Path, monkeypatch
+) -> None:
+    """共同发布器门禁：观察目录可到达上传端；强制预览、缺报告或摘要不匹配均不得触发上传。"""
+    from plugin_index import publish as publish_mod
+    from plugin_index.protocol import build_catalog
+
+    monkeypatch.chdir(tmp_path)
+    host_dir = Path("rel-host")
+    script = host_dir / "scripts" / "plugin_compliance_check.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import hashlib, json, sys\n"
+        "from pathlib import Path\n"
+        "wheel = Path(sys.argv[1])\n"
+        "sha = hashlib.sha256(wheel.read_bytes()).hexdigest()\n"
+        f"print(json.dumps({{'host_commit': '{HOST_SHA}', 'tool_error': False, 'blocked': True, "
+        "'provenance': [{'wheel_sha256': sha}], "
+        "'findings': [{'rule': 'BASE-S14', 'severity': 'BLOCKER', 'error': 'native'}]}))\n",
+        encoding="utf-8",
+    )
+
+    wheel_bytes = b"demo-wheel"
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    pkg_payload = deepcopy(project)
+    pkg_payload["urls"] = [
+        {
+            "packagetype": "bdist_wheel",
+            "filename": f"auto_mas_demo-{pkg_payload['info']['version']}-py3-none-any.whl",
+            "url": (
+                "https://files.pythonhosted.org/packages/x/"
+                f"auto_mas_demo-{pkg_payload['info']['version']}-py3-none-any.whl"
+            ),
+            "digests": {"sha256": wheel_sha},
+            "yanked": False,
+        }
+    ]
+    (tmp_path / "packages.json").write_text('["auto-mas-demo"]', encoding="utf-8")
+    (tmp_path / "blacklist.json").write_text(
+        '{"packages": [], "pypi_users": [], "pypi_organizations": []}', encoding="utf-8"
+    )
+    (tmp_path / "compliance.json").write_text(
+        json.dumps(
+            {
+                "host_repository": "AUTO-MAS-Project/AUTO-MAS",
+                "host_commit": HOST_SHA,
+                "mode": "report",
+                "enforcement": "enforce-new",
+                "release_mode": False,
+                "official_organizations": ["auto-mas"],
+                "official_packages": [],
+                "allow_artifacts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_urlopen(request, *, timeout):
+        url = request.full_url
+        headers = Message()
+        if url == "https://pypi.org/simple/":
+            headers["Content-Type"] = "application/vnd.pypi.simple.v1+json"
+            return addinfourl(BytesIO(b'{"projects": []}'), headers, url, 200)
+        if url.startswith("https://pypi.org/pypi/"):
+            headers["Content-Type"] = "application/json"
+            return addinfourl(BytesIO(json.dumps(pkg_payload).encode("utf-8")), headers, url, 200)
+        if url.startswith("https://files.pythonhosted.org/packages/"):
+            headers["Content-Type"] = "application/octet-stream"
+            return addinfourl(BytesIO(wheel_bytes), headers, url, 200)
+        raise AssertionError(f"unexpected URL: {url}")
+
+    class _FakeOpener:
+        def open(self, request, *, timeout):
+            return fake_urlopen(request, timeout=timeout)
+
+    monkeypatch.setattr(http_mod, "urlopen", fake_urlopen)
+    monkeypatch.setattr(http_mod, "build_opener", lambda *_: _FakeOpener())
+
+    public_url = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download"
+    live_doc = [build_catalog([])]
+    uploads: list[bytes] = []
+
+    def fake_get(_url, **_kw):
+        return live_doc[0]
+
+    def fake_upload(_url, _token, content, _note):
+        uploads.append(content)
+        live_doc[0] = json.loads(content.decode("utf-8"))
+        return {
+            "code": 0,
+            "data": {
+                "id": 7,
+                "project_key": "auto-mas",
+                "category_key": "Client",
+                "file_key": "plugins",
+                "published_version_no": 2,
+                "version": {"version_no": 2, "review_status": "approved"},
+            },
+        }
+
+    monkeypatch.setattr(publish_mod, "get_json", fake_get)
+    monkeypatch.setattr(publish_mod, "_upload", fake_upload)
+    monkeypatch.setenv("AUTOMAS_TOKEN", "test-token")
+
+    def run_collect(mode: str, prefix: str) -> None:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "plugin-index",
+                "--packages",
+                "packages.json",
+                "--blacklist",
+                "blacklist.json",
+                "--compliance-config",
+                "compliance.json",
+                "--compliance-mode",
+                mode,
+                "--host-repo",
+                "rel-host",
+                "--host-python",
+                sys.executable,
+                "--output",
+                f"{prefix}/plugins.json",
+                "--report",
+                f"{prefix}/report.json",
+                "--compliance-output",
+                f"{prefix}/evidence.json",
+            ],
+        )
+        assert main() == 0
+
+    def run_publish(source: str, report: str) -> int:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "plugin-index-publish",
+                "--source",
+                source,
+                "--report",
+                report,
+                "--file-id",
+                "7",
+                "--public-url",
+                public_url,
+            ],
+        )
+        return publish_mod.main()
+
+    # 1. report 观察目录可正常通过共同发布器到达替身上传端
+    run_collect("report", "report-out")
+    assert run_publish("report-out/plugins.json", "report-out/report.json") == 0
+    assert len(uploads) == 1
+
+    # 2. enforce 预览目录被共同发布器拦截，绝不触达上传端
+    run_collect("enforce", "enforce-out")
+    assert run_publish("enforce-out/plugins.json", "enforce-out/report.json") == 1
+    assert len(uploads) == 1
+
+    # 3. 缺少采集报告证明时拒绝发布
+    assert run_publish("report-out/plugins.json", "missing-report.json") == 1
+    assert len(uploads) == 1
+
+    # 4. 报告摘要与待发目录不匹配（试图拿 report 报告冒充发布 enforce 预览目录）时拒绝发布
+    assert run_publish("enforce-out/plugins.json", "report-out/report.json") == 1
+    assert len(uploads) == 1

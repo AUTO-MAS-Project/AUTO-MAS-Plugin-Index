@@ -1,0 +1,12 @@
+{
+  "host_repository": "AUTO-MAS-Project/AUTO-MAS",
+  "host_commit": "ccc1f715ef847e853fe850b03a571a0308a37f8c",
+  "mode": "report",
+  "enforcement": "enforce-new",
+  "release_mode": false,
+  "official_organizations": [
+    "auto-mas"
+  ],
+  "official_packages": [],
+  "allow_artifacts": []
+}

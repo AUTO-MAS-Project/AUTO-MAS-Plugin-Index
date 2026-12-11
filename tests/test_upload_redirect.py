@@ -136,6 +136,12 @@ def test_https_node_redirect_keeps_machine_auth_and_multipart(
             canonical_bytes(catalog),
             file_id=7,
             token=token,
+            report={
+                "changed": True,
+                "publishable": True,
+                "compliance_mode": "off",
+                "catalog_revision": catalog["revision"],
+            },
             base_url=origin,
             public_url=f"{origin}/api/v1/files/auto-mas/Client/plugins/download",
             change_note="machine credential redirect test",

@@ -12,6 +12,18 @@ from plugin_index.publish import PublishError, publish, publish_icon
 PUBLIC = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download"
 
 
+def _report_for(document: dict, *, source_revision: str | None = None) -> dict:
+    report: dict = {
+        "changed": True,
+        "publishable": True,
+        "compliance_mode": "off",
+        "catalog_revision": document["revision"],
+    }
+    if source_revision is not None:
+        report["source_revision"] = source_revision
+    return report
+
+
 @pytest.mark.parametrize("upload_status", [None, 409])
 def test_icon_publish_reuses_same_hash_and_keeps_prior_image_on_change(upload_status):
     content = b"exported PNG bytes"
@@ -90,6 +102,7 @@ def test_unchanged_public_catalog_does_not_upload(catalog, different_timestamp):
         file_id=7,
         public_url=PUBLIC,
         token="secret",
+        report=_report_for(catalog),
         get=lambda *args, **kwargs: live,
         upload=upload,
     )
@@ -117,6 +130,7 @@ def test_publish_and_retry_read_live_public_content(catalog, lost_response):
         file_id=7,
         public_url=PUBLIC,
         token="secret",
+        report=_report_for(desired),
         get=lambda *args, **kwargs: live[0],
         upload=upload,
         sleep=lambda _: None,
@@ -138,6 +152,7 @@ def test_pending_upload_is_not_reported_as_published(catalog):
             file_id=7,
             public_url=PUBLIC,
             token="secret",
+            report=_report_for(catalog),
             get=lambda *args, **kwargs: build_catalog([]),
             upload=lambda *args: response(approved=False),
         )
@@ -160,6 +175,7 @@ def test_unreadable_data_station_does_not_start_upload(catalog):
             file_id=7,
             public_url=PUBLIC,
             token="secret",
+            report=_report_for(catalog),
             get=get,
             upload=upload,
         )
@@ -202,6 +218,7 @@ def test_publish_rebuilt_catalog_to_same_file(catalog, source_schema):
         file_id=7,
         public_url=PUBLIC,
         token="secret",
+        report=_report_for(catalog, source_revision=revision),
         get=lambda *args, **kw: live[0],
         upload=upload,
         sleep=lambda _: None,
@@ -238,6 +255,7 @@ def test_publish_refuses_icons_on_another_data_center(catalog):
             public_url=f"{base_url}/api/v1/files/auto-mas/Client/plugins/download",
             base_url=base_url,
             token="test-key",
+            report=_report_for(document),
             get=lambda *args, **kwargs: pytest.fail(
                 "must reject before contacting the data center"
             ),

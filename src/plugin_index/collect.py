@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,12 +19,17 @@ from urllib.parse import quote, urlsplit
 from .blacklist import Blacklist, pypi_organization
 from .changelog import fetch_markdown, release_notes
 from .compliance import (
+    TARGET_PYTHON_VERSION,
     CompliancePolicy,
     PackageComplianceResult,
     abspath_no_symlink,
     build_evidence_document,
     build_not_run_evidence_document,
     evaluate_package,
+    load_json_strict,
+    resolve_candidate_origin,
+    resolve_target_python_version,
+    verify_host_repo,
 )
 from .http import get_json
 from .icon import fetch_icon
@@ -41,6 +48,7 @@ from .publish import DEFAULT_BASE_URL, PublishError, publish_icon, validate_icon
 
 PYPI = "https://pypi.org"
 _SIMPLE_JSON = "application/vnd.pypi.simple.v1+json"
+_REPORT_COMPLIANCE_BUDGET_SECONDS = 420.0
 log = logging.getLogger(__name__)
 
 
@@ -53,6 +61,91 @@ class _PackageResult:
     compliance_rejected: bool = False
     icon: bytes | None = None
     compliance: PackageComplianceResult | None = None
+
+
+def _validate_evaluator_result(
+    raw: object,
+    draft: dict,
+    policy: CompliancePolicy,
+) -> PackageComplianceResult:
+    """校验注入或默认合规评估器的返回值身份、来源、状态与非空证据，防止假通过结果混入目录。"""
+    if not isinstance(raw, PackageComplianceResult):
+        raise TypeError(
+            f"compliance evaluator returned {type(raw).__name__}, expected PackageComplianceResult"
+        )
+    if package_key(raw.package_name) != package_key(draft["package_name"]):
+        raise ValueError(
+            f"compliance result package mismatch: {raw.package_name!r} != {draft['package_name']!r}"
+        )
+    if raw.plugin_name != draft["plugin_name"]:
+        raise ValueError(
+            f"compliance result plugin mismatch: {raw.plugin_name!r} != {draft['plugin_name']!r}"
+        )
+    if raw.version != draft["version"]:
+        raise ValueError(
+            f"compliance result version mismatch: {raw.version!r} != {draft['version']!r}"
+        )
+    expected_origin = resolve_candidate_origin(policy, draft)
+    if raw.candidate_origin != expected_origin:
+        raise ValueError(
+            f"compliance result origin mismatch: {raw.candidate_origin!r} != {expected_origin!r}"
+        )
+    if raw.status not in {"pass", "fail", "error"}:
+        raise ValueError(f"invalid compliance status: {raw.status!r}")
+    if type(raw.blocked) is not bool or type(raw.tool_error) is not bool:
+        raise ValueError("compliance result blocked/tool_error must be booleans")
+    if raw.tool_error and raw.status != "error":
+        raise ValueError("compliance result has tool_error=True with non-error status")
+    if raw.status == "pass":
+        if raw.blocked or raw.tool_error or raw.blocking_rules:
+            raise ValueError("compliance result cannot be status='pass' when blocked or failing")
+        if not raw.wheels or not raw.wheel_checks or not raw.checked_targets:
+            raise ValueError("compliance pass result must include checked wheels and targets")
+        if not all(
+            isinstance(w, dict) and w.get("checked") is True and isinstance(w.get("sha256"), str)
+            for w in raw.wheels
+        ):
+            raise ValueError("compliance pass result has unchecked wheel entries")
+        if not all(
+            isinstance(c, dict) and c.get("status") == "pass" and c.get("supported_target") is True
+            for c in raw.wheel_checks
+        ):
+            raise ValueError("compliance pass result has non-passing wheel_checks")
+    return raw
+
+
+def _canonical_output_path(path: Path) -> str:
+    """解析父目录符号链接/联接并规范大小写，准确发现不同写法指向的同一输出文件。"""
+    resolved_parent = os.path.realpath(os.path.abspath(path.parent))
+    return os.path.normcase(os.path.join(resolved_parent, path.name))
+
+
+def _validate_distinct_output_paths(output: Path, report: Path, compliance_output: Path) -> None:
+    """防止多个输出参数指向同一文件，导致彼此覆盖或清理时误删刚生成的目录/报告。"""
+    resolved = [
+        _canonical_output_path(output),
+        _canonical_output_path(report),
+        _canonical_output_path(compliance_output),
+    ]
+    if len(set(resolved)) != 3:
+        raise ValueError("--output, --report, and --compliance-output must be distinct paths")
+
+
+def _cleanup_stale_evidence(path: Path) -> None:
+    """仅当旧文件确认为本工具生成的 schema v1 合规证据时才在 off 模式下清理。"""
+    if not path.is_file():
+        return
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if (
+        isinstance(doc, dict)
+        and doc.get("schema_version") == 1
+        and "host_commit" in doc
+        and isinstance(doc.get("packages"), dict)
+    ):
+        path.unlink(missing_ok=True)
 
 
 def read_public_catalog(public_url: str, *, get=get_json) -> dict | None:
@@ -123,6 +216,7 @@ def collect(
     known_packages: tuple[str, ...] = (),
     blacklist: Blacklist | None = None,
     discover: bool = False,
+    preview: bool = False,
     get=get_json,
     discovery=discover_packages,
     fetch_notes=fetch_markdown,
@@ -130,10 +224,25 @@ def collect(
     icon_publisher=None,
     compliance_policy: CompliancePolicy | None = None,
     compliance_evaluator=None,
+    compliance_not_run_reason: str | None = None,
+    compliance_target_python_version: str = TARGET_PYTHON_VERSION,
+    compliance_host_git_verified: bool = False,
     evidence_out: dict | None = None,
     now: datetime | None = None,
 ) -> tuple[dict, dict]:
     """联合数据站已知包与补录包采集；已知读取失败不发布残缺目录，无变化保留原文档时间。"""
+    if preview and icon_publisher is not None:
+        raise ValueError("preview mode cannot publish icons")
+    if compliance_policy is not None:
+        if not isinstance(compliance_policy, CompliancePolicy):
+            raise TypeError("compliance_policy must be a CompliancePolicy or None")
+        if compliance_policy.mode == "enforce":
+            if icon_publisher is not None:
+                raise ValueError(
+                    "compliance mode 'enforce' is currently preview-only and cannot publish icons"
+                )
+            if compliance_evaluator is None:
+                raise ValueError("compliance evaluator is required when compliance mode is enforce")
     if previous is not None:
         previous = validate_catalog(previous)
     if not isinstance(packages, list) or not all(
@@ -208,7 +317,28 @@ def collect(
                 and compliance_policy.mode != "off"
                 and compliance_evaluator is not None
             ):
-                compliance_result = compliance_evaluator(payload, draft)
+                try:
+                    compliance_result = _validate_evaluator_result(
+                        compliance_evaluator(payload, draft), draft, compliance_policy
+                    )
+                except Exception as exc:
+                    err_msg = f"unexpected evaluator error: {type(exc).__name__}: {exc}"
+                    compliance_result = PackageComplianceResult(
+                        package_name=draft["package_name"],
+                        plugin_name=draft["plugin_name"],
+                        version=draft["version"],
+                        candidate_origin=resolve_candidate_origin(compliance_policy, draft),
+                        status="error",
+                        blocked=True,
+                        tool_error=True,
+                        wheels=(),
+                        allowlisted_artifacts=(),
+                        blocking_rules=(),
+                        findings_count=0,
+                        findings=(),
+                        error=err_msg,
+                    )
+                    log.warning("Compliance evaluator failed for %s: %s", name, err_msg)
                 if compliance_policy.mode == "enforce":
                     if compliance_result.status == "error":
                         return _PackageResult(
@@ -216,7 +346,7 @@ def collect(
                             error=f"compliance:{compliance_result.error or 'tool_error'}",
                             compliance=compliance_result,
                         )
-                    if compliance_result.blocked:
+                    if compliance_result.blocked or compliance_result.status == "fail":
                         return _PackageResult(
                             name,
                             compliance_rejected=True,
@@ -244,17 +374,20 @@ def collect(
         raise ValueError(f"catalog incomplete; keep published catalog: {failures}")
     for name, error in failures:
         log.warning("Skipping unknown candidate %s: %s", name, error)
+    # 头像发布前先验证目录整体合法（含跨包 plugin_name 唯一性），避免生成非法目录前留下孤立头像。
     if icon_publisher is not None:
-        icons = {}
+        icons: dict[bytes, list[dict]] = {}
         for result in results:
             if result.draft is not None and result.icon is not None:
                 icons.setdefault(result.icon, []).append(result.draft)
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            for entries, path in zip(
-                icons.values(), executor.map(icon_publisher, icons), strict=True
-            ):
-                for entry in entries:
-                    entry["icon_png"] = path
+        if icons:
+            build_catalog(drafts, previous=previous, now=now)
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                for entries, path in zip(
+                    icons.values(), executor.map(icon_publisher, icons), strict=True
+                ):
+                    for entry in entries:
+                        entry["icon_png"] = path
     document = build_catalog(drafts, previous=previous, now=now)
     current_entries = {package_key(entry["package_name"]): entry for entry in document["plugins"]}
     removed_icons: dict[str, list[dict[str, str]]] = {}
@@ -275,8 +408,12 @@ def collect(
             file_path = icon.split("/cover?", 1)[0]
             if file_path in referenced_by:
                 referenced_by[file_path].append(name)
+    effective_mode = compliance_policy.mode if compliance_policy is not None else "off"
+    is_preview = preview or effective_mode == "enforce"
     report: dict = {
         "changed": previous is None or document["revision"] != previous["revision"],
+        "publishable": not is_preview,
+        "compliance_mode": effective_mode,
         "checked_packages": len(names),
         "plugins": len(drafts),
         "blocked": sorted(blocked),
@@ -287,29 +424,56 @@ def collect(
             for path, plugins in removed_icons.items()
         ],
     }
+    if is_preview:
+        report["preview_only"] = True
     if compliance_policy is not None and compliance_policy.mode != "off":
-        compliance_results = [
-            result.compliance for result in results if result.compliance is not None
-        ]
-        evidence = build_evidence_document(
-            compliance_policy,
-            compliance_results,
-            catalog_revision=document["revision"],
-            generated_at=now,
-        )
-        if evidence_out is not None:
-            evidence_out.clear()
-            evidence_out.update(evidence)
-        report["compliance"] = {
-            "status": evidence["status"],
-            **evidence["summary"],
-            "mode": compliance_policy.mode,
-            "enforcement": compliance_policy.enforcement,
-            "host_commit": compliance_policy.host_commit,
-        }
-        report["compliance_rejected"] = sorted(compliance_rejected)
-        if compliance_policy.mode == "enforce":
-            report["compliance_preview_only"] = True
+        if compliance_evaluator is None:
+            reason = compliance_not_run_reason or "compliance evaluator not configured"
+            evidence = build_not_run_evidence_document(
+                compliance_policy,
+                catalog_revision=document["revision"],
+                reason=reason,
+                generated_at=now,
+                target_python_version=compliance_target_python_version,
+                host_git_verified=compliance_host_git_verified,
+            )
+            if evidence_out is not None:
+                evidence_out.clear()
+                evidence_out.update(evidence)
+            report["compliance"] = {
+                "status": "not_run",
+                "reason": reason,
+                **evidence["summary"],
+                "mode": compliance_policy.mode,
+                "enforcement": compliance_policy.enforcement,
+                "host_commit": compliance_policy.host_commit,
+            }
+            report["compliance_rejected"] = []
+        else:
+            compliance_results = [
+                result.compliance for result in results if result.compliance is not None
+            ]
+            evidence = build_evidence_document(
+                compliance_policy,
+                compliance_results,
+                catalog_revision=document["revision"],
+                generated_at=now,
+                target_python_version=compliance_target_python_version,
+                host_git_verified=compliance_host_git_verified,
+            )
+            if evidence_out is not None:
+                evidence_out.clear()
+                evidence_out.update(evidence)
+            report["compliance"] = {
+                "status": evidence["status"],
+                **evidence["summary"],
+                "mode": compliance_policy.mode,
+                "enforcement": compliance_policy.enforcement,
+                "host_commit": compliance_policy.host_commit,
+            }
+            report["compliance_rejected"] = sorted(compliance_rejected)
+            if compliance_policy.mode == "enforce":
+                report["compliance_preview_only"] = True
     return document, report
 
 
@@ -322,6 +486,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=Path("api/v1/plugins.json"))
     parser.add_argument("--report", type=Path, default=Path("collect-report.json"))
     parser.add_argument("--discover", action="store_true")
+    parser.add_argument("--preview", action="store_true", help="仅生成预览产物，不可发布到线上")
     parser.add_argument("--publish-icons", action="store_true", help="将头像发布到数据站")
     parser.add_argument("--rebuild", action="store_true", help="重新采集线上已知包和发现的包")
     parser.add_argument(
@@ -362,6 +527,13 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
+        _validate_distinct_output_paths(args.output, args.report, args.compliance_output)
+    except ValueError as error:
+        log.error("Collection failed: %s", error)
+        return 1
+    try:
+        if args.preview and args.publish_icons:
+            raise ValueError("--preview cannot be combined with --publish-icons")
         if args.publish_icons:
             validate_icon_target(
                 os.environ.get("AUTOMAS_BASE_URL") or DEFAULT_BASE_URL, args.public_url
@@ -369,11 +541,12 @@ def main() -> int:
         blacklist = Blacklist.from_config(json.loads(args.blacklist.read_text(encoding="utf-8")))
         compliance_policy: CompliancePolicy | None = None
         compliance_evaluator = None
-        compliance_not_run_policy: CompliancePolicy | None = None
         compliance_not_run_reason: str | None = None
+        target_python_version = TARGET_PYTHON_VERSION
+        host_git_verified = False
         if args.compliance_config.is_file():
             compliance_policy = CompliancePolicy.from_config(
-                json.loads(args.compliance_config.read_text(encoding="utf-8"))
+                load_json_strict(args.compliance_config.read_text(encoding="utf-8"))
             )
             if args.compliance_mode is not None:
                 compliance_policy = compliance_policy.with_mode(args.compliance_mode)
@@ -390,16 +563,21 @@ def main() -> int:
                 prepare_error = "--host-repo is required when compliance mode is active"
             elif prepare_error is None and args.host_repo is not None:
                 host_repo_abs = Path(os.path.abspath(args.host_repo))
-                host_script = host_repo_abs / "scripts" / "plugin_compliance_check.py"
-                if not host_script.is_file():
-                    prepare_error = f"host compliance script not found: {host_script}"
-                elif args.host_python is not None:
-                    raw_py = str(args.host_python)
-                    if args.host_python.is_absolute() or "/" in raw_py or "\\" in raw_py:
-                        host_py_abs = Path(abspath_no_symlink(args.host_python))
-                        if not host_py_abs.is_file():
-                            prepare_error = f"host python not found: {host_py_abs}"
-            if prepare_error is not None and compliance_policy is not None:
+                try:
+                    host_git_verified = verify_host_repo(
+                        host_repo_abs, compliance_policy.host_commit
+                    )
+                    target_python_version = resolve_target_python_version(host_repo_abs)
+                except (ValueError, OSError, subprocess.SubprocessError, UnicodeError) as exc:
+                    prepare_error = str(exc)
+                else:
+                    if args.host_python is not None:
+                        raw_py = str(args.host_python)
+                        if args.host_python.is_absolute() or "/" in raw_py or "\\" in raw_py:
+                            host_py_abs = Path(abspath_no_symlink(args.host_python))
+                            if not host_py_abs.is_file():
+                                prepare_error = f"host python not found: {host_py_abs}"
+            if prepare_error is not None:
                 if compliance_policy.mode == "enforce":
                     raise ValueError(f"compliance host preparation failed: {prepare_error}")
                 log.warning(
@@ -407,10 +585,13 @@ def main() -> int:
                     "refresh with compliance marked not_run: %s",
                     prepare_error,
                 )
-                compliance_not_run_policy = compliance_policy
                 compliance_not_run_reason = prepare_error
-                compliance_policy = None
-            elif compliance_policy is not None and args.host_repo is not None:
+            elif args.host_repo is not None:
+                deadline = (
+                    time.monotonic() + _REPORT_COMPLIANCE_BUDGET_SECONDS
+                    if compliance_policy.mode == "report"
+                    else None
+                )
                 compliance_evaluator = partial(
                     evaluate_package,
                     policy=compliance_policy,
@@ -418,6 +599,7 @@ def main() -> int:
                     host_python=(
                         Path(abspath_no_symlink(args.host_python)) if args.host_python else None
                     ),
+                    deadline=deadline,
                 )
         previous = read_public_catalog(args.public_url)
         packages = json.loads(args.packages.read_text(encoding="utf-8"))
@@ -447,39 +629,29 @@ def main() -> int:
             known_packages=known_packages,
             blacklist=blacklist,
             discover=args.rebuild or args.discover or previous is None,
+            preview=args.preview,
             icon_publisher=icon_publisher,
             compliance_policy=compliance_policy,
             compliance_evaluator=compliance_evaluator,
+            compliance_not_run_reason=compliance_not_run_reason,
+            compliance_target_python_version=target_python_version,
+            compliance_host_git_verified=host_git_verified,
             evidence_out=evidence_doc,
         )
-        if compliance_not_run_policy is not None and compliance_not_run_reason is not None:
-            not_run = build_not_run_evidence_document(
-                compliance_not_run_policy,
-                catalog_revision=document["revision"],
-                reason=compliance_not_run_reason,
-            )
-            evidence_doc.clear()
-            evidence_doc.update(not_run)
-            report["compliance"] = {
-                "status": "not_run",
-                "reason": compliance_not_run_reason,
-                **not_run["summary"],
-                "mode": compliance_not_run_policy.mode,
-                "enforcement": compliance_not_run_policy.enforcement,
-                "host_commit": compliance_not_run_policy.host_commit,
-            }
-            report["compliance_rejected"] = []
         if source_revision is not None:
             report["source_revision"] = source_revision
             report["changed"] = document["revision"] != source_revision
         if requires_rebuild:
             report["requires_rebuild"] = True
+            report["publishable"] = False
         write_document(args.output, document)
         write_document(args.report, report)
         if evidence_doc:
             write_document(args.compliance_output, evidence_doc)
-    except (OSError, ValueError, TypeError, PublishError) as error:
-        write_document(args.report, {"error": str(error), "changed": False})
+        else:
+            _cleanup_stale_evidence(args.compliance_output)
+    except (OSError, ValueError, TypeError, PublishError, subprocess.SubprocessError) as error:
+        write_document(args.report, {"error": str(error), "changed": False, "publishable": False})
         log.error("Collection failed: %s", error)
         return 1
     log.info(

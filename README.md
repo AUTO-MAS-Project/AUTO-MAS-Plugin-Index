@@ -45,13 +45,17 @@ uv run plugin-index [--public-url <URL>] [--discover]
 
 按第三期定稿（方案 A / A / B），市场仓库作为唯一合规签发方，不直接信任插件作者侧 CI 报告，发行版客户端也永远不核验合规报告。采集器默认读取 [config/compliance.json](config/compliance.json)：
 
-- `host_repository` / `host_commit`：固定 40 位提交 SHA 的主仓 `AUTO-MAS`，确保市场侧按统一规则版本复跑。
+- `host_repository` / `host_commit`：固定 40 位提交 SHA 的主仓 `AUTO-MAS`，确保市场侧按统一规则版本复跑；本地检出含 `.git` 时会在采集前核对 `HEAD` 与工作树清洁性。
 - `mode`：
-  - `report`（默认观察阶段）：逐一下载并核对目标版本全部未撤回 `.whl` 的 PyPI SHA-256，调用主仓 `scripts/plugin_compliance_check.py` 复跑并写入 `compliance-evidence.json`（含 `checked_targets`）与 `collect-report.json`，不剔除存量目录项；宿主准备失败时记为 `status: "not_run"`（不将任何包记为通过）并继续原目录刷新。
-  - `enforce`（当前仅限 `preview` 演练）：合规未通过或缺少可校验 `.whl` 的包将被拒收（写入 `compliance_rejected` 并从预览目录排除），已知包遇工具/准备异常采用 fail-closed 阻断；当前阶段工作流仅允许在 `operation=preview` 下运行 `enforce`（禁止发布线上目录），CLI 亦禁止与 `--publish-icons` 混用，分批生产强制准入待按主仓 T19 / T18 另行验收后开放。
-  - `off`：关闭市场合规复跑。
-- `official_organizations` / `official_packages`：官方来源清单（默认 PyPI 组织 `auto-mas`），映射为 `--candidate-origin official`；未命中者按 `community` 严格执行 `BASE-S14`（拒收自编译原生二进制与 PyArmor / JS Packer）。
-- `allow_artifacts`：维护者按实际 wheel 64 位 SHA-256 与明确理由配置的显式例外白名单（`--allow-artifact SHA256 REASON`）。
+  - `report`（默认观察阶段）：逐一下载并核对目标版本全部未撤回 `.whl` 的 PyPI SHA-256，调用主仓 `scripts/plugin_compliance_check.py` 复跑并写入 `compliance-evidence.json`（含逐文件/目标的 `wheel_checks`、`checked_targets`、`target_python_version` 与 `check_scope`）与 `collect-report.json`，不剔除存量目录项；宿主准备失败或未传 `--host-repo` 时记为 `status: "not_run"`（不将任何包记为通过）并继续原目录刷新。
+  - `enforce`（当前仅限 `preview` 演练）：合规未通过或缺少可校验 `.whl` 的包将被拒收（写入 `compliance_rejected` 并从预览目录排除），已知包遇工具/准备异常采用 fail-closed 阻断；禁止与 `enforcement="shadow"` 组合；当前阶段工作流仅允许在 `operation=preview` 下运行 `enforce`（禁止发布线上目录），`collect()` 与 CLI 亦禁止与发布头像混用，分批生产强制准入待按主仓 T19 / T18 另行验收后开放。
+  - `off`：关闭市场合规复跑（并清理本地遗留的旧 `--compliance-output` 证据文件）。
+- `enforcement` / `release_mode`：
+  - `enforcement` 控制宿主规则严格度（`shadow` / `enforce-new` / `enforce-strict`，`mode="enforce"` 禁止 `shadow`）。
+  - `release_mode` 控制宿主是否传入 `--release`（当前 `false` 对应开发顺延 SDK 口径，证据字段 `sdk_mode` 会显式标明 `dev_next_beta` 或 `release_source`，`target_python_version` 读取固定宿主的 `.python-version`）。
+- `official_organizations` / `official_packages`：官方来源清单（默认 PyPI 组织 `auto-mas`），映射为 `--candidate-origin official`；未命中者按 `community` 严格执行 `BASE-S14`。
+- `allow_artifacts`：维护者按实际 wheel 64 位 SHA-256 与明确理由配置的显式例外白名单（`--allow-artifact SHA256 REASON`，禁止重复摘要）。
+- **检查范围与局限声明**：当前市场侧执行宿主静态零执行检查（`check_scope` 明确记录 `static=true`、`install_deps=false`、`verify_uv=false`、`runtime=false`、`single_wheel_peer_isolation=false`），单制品复跑不交叉检查 `BASE-S05` 跨插件私调；纯 Python wheel 抽样校验 `win_amd64` 与 `linux_x86_64`（证据显式列出未覆盖的 `unverified_pure_wheel_targets`）；`BASE-S14` 仅基于已知扩展/魔数与 PyArmor / JS Packer 特征扫描 wheel 直接成员，不解包嵌套归档或第三方传递依赖，也不代表“已证明无任何未知混淆或动态载荷”。此外，`--host-repo` 必须保留 `.git` 且 `HEAD` 与工作树清洁性核验通过，否则 `report` 降级 `not_run`、`enforce` 阻断退出。
 
 ### 黑名单机制
 
@@ -95,8 +99,15 @@ uv run plugin-index
     [--output <PATH>]
     [--report <PATH>]
     [--discover]
+    [--preview]
     [--rebuild]
     [--publish-icons]
+    [--compliance-config <PATH>]
+    [--compliance-mode off|report|enforce]
+    [--host-repo <PATH>]
+    [--host-python <PATH>]
+    [--compliance-output <PATH>]
+    [--compliance-prepare-error <TEXT>]
     [-h | --help]
 ```
 
@@ -106,8 +117,15 @@ uv run plugin-index
 - `--output <PATH>`：指定生成目录的保存路径，默认为 `api/v1/plugins.json`。
 - `--report <PATH>`：指定采集报告的保存路径，默认为 `collect-report.json`。
 - `--discover`：启用 PyPI 新候选扫描。没有上一版公开目录时会自动启用发现。
+- `--preview`：显式标记本次输出仅用于预览（报告写入 `preview_only: true` 与 `publishable: false`），禁止与 `--publish-icons` 混用，亦无法通过 `plugin-index-publish` 发布到既有线上文件。
 - `--rebuild`：从上一版公开目录的已知包名和新发现候选重建目录。有上一版时，将其内容摘要写入采集报告的 `source_revision`。
-- `--publish-icons`：从 wheel 提取头像并发布到官方数据站。该选项要求目录与头像使用同一个官方数据站地址。采集命令验证图片可公开读取后才写入目录。
+- `--publish-icons`：从 wheel 提取头像并发布到官方数据站。该选项要求目录与头像使用同一个官方数据站地址，且不能与 `enforce` 预览模式混用。采集命令验证目录合法与图片可公开读取后才写入目录。
+- `--compliance-config <PATH>`：指定市场合规复跑配置，默认为 `config/compliance.json`。
+- `--compliance-mode <MODE>`：覆盖配置中的合规执行模式（`off` / `report` / `enforce`）。
+- `--host-repo <PATH>`：指定已检出到固定 `host_commit` 的 `AUTO-MAS` 主仓路径；本地运行省略时，`report` 模式记为 `not_run` 并照常刷新目录，`enforce` 模式直接报错退出。
+- `--host-python <PATH>`：指定用于执行主仓 `scripts/plugin_compliance_check.py` 的宿主虚拟环境 Python 路径（不解引用符号链接以保持 `.venv` 识别）。
+- `--compliance-output <PATH>`：指定合规复跑证据的输出路径，默认为 `compliance-evidence.json`。
+- `--compliance-prepare-error <TEXT>`：供工作流传入上游宿主检出/环境同步失败原因。
 - `-h` 或 `--help`：显示命令帮助并退出。
 
 #### 发布插件目录
@@ -127,7 +145,7 @@ uv run plugin-index-publish
 ```
 
 - `--source <PATH>`：指定要上传的本地目录 JSON，默认为 `api/v1/plugins.json`。如果采集时使用了 `--output`，发布时传入对应路径。
-- `--report <PATH>`：指定与待发目录配套的采集报告 JSON，默认为 `collect-report.json`。发布器会核对 `catalog_revision` 与待发目录一致，并拒绝缺少证明、摘要不匹配或带有 `compliance_preview_only`（`enforce` 预览）标记的目录。
+- `--report <PATH>`：指定与待发目录配套的采集报告 JSON，默认为 `collect-report.json`。发布器在受控工作流/CLI 信任边界内核对 `publishable`、`compliance_mode`、`catalog_revision`、`source_revision` 与待发目录一致，并拒绝缺少报告、重复键、常规 `preview_only` 或 `compliance_preview_only`（`enforce` 预览）产物；该校验用于防工作流/CLI 误发，而非对抗同时掌握本地文件写权限与 `AUTOMAS_TOKEN` 的主动篡改者。
 - `--base-url <URL>`：指定数据站的 HTTPS 源地址。省略时读取 `AUTOMAS_BASE_URL`，未设置时使用 `https://data.auto-mas.top`。
 - `--file-id <ID>`：指定数据站文件 ID，须为正整数。省略时读取 `AUTOMAS_FILE_ID`，发布时须通过其中一种方式提供。
 - `--public-url <URL>`：指定目标文件的固定公开下载地址，须与 `--base-url` 同源。省略时读取 `AUTOMAS_PUBLIC_URL`，发布时须通过其中一种方式提供。
@@ -182,7 +200,7 @@ uv run pytest -q
 - `discover`：在刷新基础上扫描新候选，并发布变更。
 - `rebuild`：重新采集已知包和新发现的候选，生成完整目录，并在发布前校验重建时读取的公开目录摘要。
 
-首次创建数据站文件时，选择 `preview`，从 `plugin-catalog` 产物下载 `api/v1/plugins.json`，用它在数据站创建文件。取得文件 ID 和固定公开下载地址后，按[配置工作流](#配置工作流)填写对应变量。
+首次创建数据站文件（一次性初始化）时，选择 `preview` 且 `compliance_mode` 保持 `config`/`report`/`off`（**禁止**将 `compliance_mode=enforce` 生成的演练预览产物导入线上数据站），从 `plugin-catalog` 产物下载 `api/v1/plugins.json`，用它在数据站创建文件。取得文件 ID 和固定公开下载地址后，按[配置工作流](#配置工作流)填写对应变量。
 
 ## 插件目录格式
 

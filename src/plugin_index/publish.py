@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 
+from .compliance import load_json_strict
 from .http import get_bytes, get_json
 from .protocol import (
     ICON_CATEGORY,
@@ -23,7 +25,7 @@ from .protocol import (
 )
 
 DEFAULT_BASE_URL = "https://data.auto-mas.top"
-_UNSET = object()
+_REVISION_RE = re.compile(r"^[0-9a-f]{64}$")
 log = logging.getLogger(__name__)
 
 
@@ -238,24 +240,84 @@ def _matches(public_url: str, expected: dict, get, replace_revision: str | None 
     return validate_catalog(current)["revision"] == expected["revision"]
 
 
-def validate_publish_report(report: object, expected: dict) -> None:
-    """发布前校验采集报告与待发目录摘要一致，且不放行合规预览目录或异常报告。"""
+def validate_publish_report(
+    report: object,
+    expected: dict,
+    *,
+    replace_revision: str | None = None,
+) -> None:
+    """发布前严格校验采集报告类型、发布资格、预览标记、合规模式、摘要与重建源版本绑定。"""
     if not isinstance(report, dict):
         raise PublishError("collect report must be a JSON object")
-    if report.get("error"):
+    if "error" in report:
         raise PublishError("collect report recorded an error; refusing to publish")
-    if report.get("requires_rebuild") is True:
-        raise PublishError("collect report requires rebuild before publishing")
-    if report.get("compliance_preview_only") is True:
+    publishable = report.get("publishable")
+    if type(publishable) is not bool or not publishable:
+        raise PublishError("collect report is not marked publishable; refusing to publish")
+    changed = report.get("changed")
+    if type(changed) is not bool:
+        raise PublishError("collect report missing boolean changed flag; refusing to publish")
+    if "requires_rebuild" in report:
+        requires_rebuild = report["requires_rebuild"]
+        if type(requires_rebuild) is not bool or requires_rebuild:
+            raise PublishError("collect report requires rebuild before publishing")
+    if "preview_only" in report:
+        preview_only = report["preview_only"]
+        if type(preview_only) is not bool or preview_only:
+            raise PublishError("catalog is marked preview_only; refusing to publish")
+    if "compliance_preview_only" in report:
+        compliance_preview_only = report["compliance_preview_only"]
+        if type(compliance_preview_only) is not bool or compliance_preview_only:
+            raise PublishError(
+                "catalog is marked compliance_preview_only (enforce preview); refusing to publish"
+            )
+    compliance_mode = report.get("compliance_mode")
+    if compliance_mode == "enforce":
+        raise PublishError("catalog was generated in enforce preview mode; refusing to publish")
+    if not isinstance(compliance_mode, str) or compliance_mode not in {"off", "report"}:
         raise PublishError(
-            "catalog is marked compliance_preview_only (enforce preview); refusing to publish"
+            "collect report missing valid compliance_mode ('off' or 'report'); refusing to publish"
         )
     compliance = report.get("compliance")
-    if isinstance(compliance, dict) and compliance.get("mode") == "enforce":
-        raise PublishError("catalog was generated in enforce preview mode; refusing to publish")
-    if report.get("catalog_revision") != expected["revision"]:
+    if compliance_mode == "off":
+        if compliance is not None:
+            raise PublishError("collect report with compliance_mode='off' cannot carry compliance")
+    else:
+        if not isinstance(compliance, dict):
+            raise PublishError("collect report with compliance_mode='report' missing compliance")
+        if compliance.get("mode") != "report":
+            raise PublishError("collect report compliance.mode mismatch; refusing to publish")
+        comp_status = compliance.get("status")
+        if not isinstance(comp_status, str) or comp_status not in {"completed", "not_run"}:
+            raise PublishError(
+                "collect report compliance.status must be 'completed' or 'not_run'; "
+                "refusing to publish"
+            )
+    catalog_revision = report.get("catalog_revision")
+    if (
+        not isinstance(catalog_revision, str)
+        or not _REVISION_RE.fullmatch(catalog_revision)
+        or catalog_revision != expected["revision"]
+    ):
         raise PublishError(
             "collect report catalog_revision does not match plugins.json; refusing to publish"
+        )
+    source_revision = report.get("source_revision")
+    if source_revision is not None and (
+        not isinstance(source_revision, str) or not _REVISION_RE.fullmatch(source_revision)
+    ):
+        raise PublishError("collect report has invalid source_revision")
+    if replace_revision is not None:
+        if not isinstance(replace_revision, str) or not _REVISION_RE.fullmatch(replace_revision):
+            raise PublishError("replace_revision must be a 64-char hex SHA-256 digest")
+        if source_revision != replace_revision:
+            raise PublishError(
+                "replace_revision does not match collect report source_revision; "
+                "refusing to publish"
+            )
+    if source_revision is not None and replace_revision is None:
+        raise PublishError(
+            "collect report carries source_revision and requires matching --replace-revision"
         )
 
 
@@ -265,10 +327,10 @@ def publish(
     file_id: int,
     public_url: str,
     token: str,
+    report: object = None,
     base_url: str = DEFAULT_BASE_URL,
     change_note: str = "AUTO-MAS plugin catalog",
     replace_revision: str | None = None,
-    report: object = _UNSET,
     get=None,
     upload=None,
     sleep=None,
@@ -282,9 +344,8 @@ def publish(
         raise PublishError("set the AUTOMAS_TOKEN Actions secret to a data-center Access Key")
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
-    expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
-    if report is not _UNSET:
-        validate_publish_report(report, expected)
+    expected = validate_catalog(load_json_strict(content.decode("utf-8-sig")))
+    validate_publish_report(report, expected, replace_revision=replace_revision)
     if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
         validate_icon_target(base_url, public_url)
     if _matches(public_url, expected, get, replace_revision):
@@ -367,7 +428,7 @@ def main() -> int:
         if not args.report.is_file():
             raise PublishError(f"collect report not found: {args.report}")
         try:
-            report_doc = json.loads(args.report.read_text(encoding="utf-8-sig"))
+            report_doc = load_json_strict(args.report.read_text(encoding="utf-8-sig"))
         except ValueError as exc:
             raise PublishError(f"collect report is not valid JSON: {exc}") from None
         result = publish(

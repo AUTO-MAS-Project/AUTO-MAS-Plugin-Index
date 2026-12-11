@@ -23,6 +23,7 @@ from .protocol import (
 )
 
 DEFAULT_BASE_URL = "https://data.auto-mas.top"
+_UNSET = object()
 log = logging.getLogger(__name__)
 
 
@@ -267,7 +268,7 @@ def publish(
     base_url: str = DEFAULT_BASE_URL,
     change_note: str = "AUTO-MAS plugin catalog",
     replace_revision: str | None = None,
-    report: dict | None = None,
+    report: object = _UNSET,
     get=None,
     upload=None,
     sleep=None,
@@ -282,7 +283,7 @@ def publish(
     if len(content) > MAX_BYTES:
         raise PublishError("status document exceeds size limit")
     expected = validate_catalog(json.loads(content.decode("utf-8-sig")))
-    if report is not None:
+    if report is not _UNSET:
         validate_publish_report(report, expected)
     if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
         validate_icon_target(base_url, public_url)

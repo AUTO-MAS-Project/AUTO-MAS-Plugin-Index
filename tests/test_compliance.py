@@ -891,9 +891,11 @@ def test_publisher_allows_report_catalog_and_blocks_enforce_preview_and_unverifi
 
     public_url = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download"
     live_doc = [build_catalog([])]
+    get_calls: list[str] = []
     uploads: list[bytes] = []
 
-    def fake_get(_url, **_kw):
+    def fake_get(url, **_kw):
+        get_calls.append(url)
         return live_doc[0]
 
     def fake_upload(_url, _token, content, _note):
@@ -965,16 +967,36 @@ def test_publisher_allows_report_catalog_and_blocks_enforce_preview_and_unverifi
     run_collect("report", "report-out")
     assert run_publish("report-out/plugins.json", "report-out/report.json") == 0
     assert len(uploads) == 1
+    gets_after_report = len(get_calls)
 
-    # 2. enforce 预览目录被共同发布器拦截，绝不触达上传端
+    # 2. enforce 预览目录被共同发布器拦截，绝不触达数据站查询与上传端
     run_collect("enforce", "enforce-out")
     assert run_publish("enforce-out/plugins.json", "enforce-out/report.json") == 1
+    assert len(get_calls) == gets_after_report
     assert len(uploads) == 1
 
-    # 3. 缺少采集报告证明时拒绝发布
+    # 3. 缺少采集报告证明时拒绝发布，不发数据站查询
     assert run_publish("report-out/plugins.json", "missing-report.json") == 1
+    assert len(get_calls) == gets_after_report
     assert len(uploads) == 1
 
     # 4. 报告摘要与待发目录不匹配（试图拿 report 报告冒充发布 enforce 预览目录）时拒绝发布
     assert run_publish("enforce-out/plugins.json", "report-out/report.json") == 1
+    assert len(get_calls) == gets_after_report
+    assert len(uploads) == 1
+
+    # 5. 报告文件内容为 JSON null 时同样拒绝发布，连数据站查询都不会发出
+    (tmp_path / "null-report.json").write_text("null", encoding="utf-8")
+    assert run_publish("enforce-out/plugins.json", "null-report.json") == 1
+    assert len(get_calls) == gets_after_report
+    assert len(uploads) == 1
+    with pytest.raises(publish_mod.PublishError, match="JSON object"):
+        publish_mod.publish(
+            (tmp_path / "enforce-out/plugins.json").read_bytes(),
+            file_id=7,
+            public_url=public_url,
+            token="test-token",
+            report=None,
+        )
+    assert len(get_calls) == gets_after_report
     assert len(uploads) == 1

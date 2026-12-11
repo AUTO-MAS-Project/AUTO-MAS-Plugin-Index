@@ -308,6 +308,8 @@ def collect(
             "host_commit": compliance_policy.host_commit,
         }
         report["compliance_rejected"] = sorted(compliance_rejected)
+        if compliance_policy.mode == "enforce":
+            report["compliance_preview_only"] = True
     return document, report
 
 
@@ -378,6 +380,11 @@ def main() -> int:
         elif args.compliance_mode and args.compliance_mode != "off":
             raise ValueError(f"compliance config not found: {args.compliance_config}")
         if compliance_policy is not None and compliance_policy.mode != "off":
+            if compliance_policy.mode == "enforce" and args.publish_icons:
+                raise ValueError(
+                    "compliance mode 'enforce' is currently preview-only and cannot be "
+                    "combined with --publish-icons"
+                )
             prepare_error = args.compliance_prepare_error.strip() or None
             if prepare_error is None and args.host_repo is None:
                 prepare_error = "--host-repo is required when compliance mode is active"

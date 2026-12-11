@@ -47,8 +47,8 @@ uv run plugin-index [--public-url <URL>] [--discover]
 
 - `host_repository` / `host_commit`：固定 40 位提交 SHA 的主仓 `AUTO-MAS`，确保市场侧按统一规则版本复跑。
 - `mode`：
-  - `report`（默认观察阶段）：逐一下载并核对目标版本全部未撤回 `.whl` 的 PyPI SHA-256，调用主仓 `scripts/plugin_compliance_check.py` 复跑并写入 `compliance-evidence.json` 与 `collect-report.json`，暂不剔除存量目录项。
-  - `enforce`（硬准入阶段）：合规未通过或缺少可校验 `.whl` 的包将被拒收（写入 `compliance_rejected` 并从目录排除）；工具故障或下载异常对已知包采用 fail-closed 策略，保留上一版公开目录避免误下架。
+  - `report`（默认观察阶段）：逐一下载并核对目标版本全部未撤回 `.whl` 的 PyPI SHA-256，调用主仓 `scripts/plugin_compliance_check.py` 复跑并写入 `compliance-evidence.json`（含 `checked_targets`）与 `collect-report.json`，不剔除存量目录项；宿主准备失败时记为 `status: "not_run"`（不将任何包记为通过）并继续原目录刷新。
+  - `enforce`（当前仅限 `preview` 演练）：合规未通过或缺少可校验 `.whl` 的包将被拒收（写入 `compliance_rejected` 并从预览目录排除），已知包遇工具/准备异常采用 fail-closed 阻断；当前阶段工作流仅允许在 `operation=preview` 下运行 `enforce`（禁止发布线上目录），CLI 亦禁止与 `--publish-icons` 混用，分批生产强制准入待按主仓 T19 / T18 另行验收后开放。
   - `off`：关闭市场合规复跑。
 - `official_organizations` / `official_packages`：官方来源清单（默认 PyPI 组织 `auto-mas`），映射为 `--candidate-origin official`；未命中者按 `community` 严格执行 `BASE-S14`（拒收自编译原生二进制与 PyArmor / JS Packer）。
 - `allow_artifacts`：维护者按实际 wheel 64 位 SHA-256 与明确理由配置的显式例外白名单（`--allow-artifact SHA256 REASON`）。

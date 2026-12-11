@@ -27,7 +27,7 @@ from plugin_index.compliance import (
     select_target_wheels,
 )
 
-HOST_SHA = "4ee4d398e5191553e67ac9e3c9d6aad53d9e2d2a"
+HOST_SHA = "ccc1f715ef847e853fe850b03a571a0308a37f8c"
 SAMPLE_SHA = "a" * 64
 SAMPLE_SHA_2 = "b" * 64
 
@@ -700,6 +700,7 @@ def test_collect_report_and_enforce_modes(catalog, project) -> None:
     assert len(doc_report["plugins"]) == 1
     assert report["compliance"]["failed"] == 1
     assert report["compliance_rejected"] == []
+    assert "compliance_preview_only" not in report
     assert evidence["packages"]["auto-mas-demo"]["blocking_rules"] == ["BASE-S14"]
 
     # enforce 模式拒收不合规包，从目录移除并记录 compliance_rejected
@@ -721,6 +722,7 @@ def test_collect_report_and_enforce_modes(catalog, project) -> None:
     )
     assert doc_enforced["plugins"] == []
     assert report_enforced["compliance_rejected"] == ["auto-mas-demo"]
+    assert report_enforced["compliance_preview_only"] is True
     assert report_enforced["removed_plugin_icons"][0]["removed_plugins"] == [
         {"package_name": "auto-mas-demo", "reason": "compliance_rejected"}
     ]
@@ -751,3 +753,59 @@ def test_collect_report_and_enforce_modes(catalog, project) -> None:
             compliance_policy=_policy("enforce"),
             compliance_evaluator=error_evaluator,
         )
+
+
+def test_enforce_mode_is_preview_only_in_cli_and_workflow(tmp_path: Path, monkeypatch) -> None:
+    """enforce 模式当前仅限预览：CLI 禁止 --publish-icons，工作流禁止非 preview 发布。"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "packages.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "blacklist.json").write_text(
+        '{"packages": [], "pypi_users": [], "pypi_organizations": []}', encoding="utf-8"
+    )
+    (tmp_path / "compliance.json").write_text(
+        json.dumps(
+            {
+                "host_repository": "AUTO-MAS-Project/AUTO-MAS",
+                "host_commit": HOST_SHA,
+                "mode": "enforce",
+                "enforcement": "enforce-new",
+                "release_mode": False,
+                "official_organizations": ["auto-mas"],
+                "official_packages": [],
+                "allow_artifacts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "plugin-index",
+            "--public-url",
+            "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download",
+            "--packages",
+            "packages.json",
+            "--blacklist",
+            "blacklist.json",
+            "--compliance-config",
+            "compliance.json",
+            "--publish-icons",
+            "--output",
+            "out/plugins.json",
+            "--report",
+            "out/report.json",
+        ],
+    )
+    assert main() == 1
+    report_doc = json.loads((tmp_path / "out/report.json").read_text(encoding="utf-8"))
+    assert report_doc["changed"] is False
+    assert "preview-only" in report_doc["error"]
+    assert not (tmp_path / "out/plugins.json").exists()
+
+    workflow_text = (Path(__file__).parents[1] / ".github" / "workflows" / "update.yml").read_text(
+        encoding="utf-8"
+    )
+    assert 'if mode == "enforce" and operation != "preview":' in workflow_text
+    assert "steps.compliance.outputs.mode != 'enforce'" in workflow_text
+    assert ".compliance_preview_only == true" in workflow_text

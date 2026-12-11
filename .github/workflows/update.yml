@@ -11,7 +11,7 @@ on:
         default: refresh
         options: [refresh, discover, preview, rebuild]
       compliance_mode:
-        description: 市场合规复跑模式（config 沿用 config/compliance.json）
+        description: 市场合规复跑模式（config 沿用 config/compliance.json；enforce 当前仅限 preview）
         type: choice
         default: config
         options: [config, report, enforce, off]
@@ -43,6 +43,7 @@ jobs:
         id: compliance
         env:
           INPUT_MODE: ${{ inputs.compliance_mode || 'config' }}
+          OPERATION: ${{ github.event_name == 'schedule' && 'refresh' || inputs.operation }}
         run: |
           python - <<'PY'
           import json, os
@@ -50,6 +51,12 @@ jobs:
           cfg = json.loads(Path("config/compliance.json").read_text(encoding="utf-8"))
           override = os.environ["INPUT_MODE"]
           mode = cfg.get("mode", "report") if override == "config" else override
+          operation = os.environ["OPERATION"]
+          if mode == "enforce" and operation != "preview":
+              raise SystemExit(
+                  "compliance mode 'enforce' is currently preview-only (operation=preview); "
+                  "publishing with enforce requires phased rollout approval"
+              )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"host_repository={cfg['host_repository']}\n")
               fh.write(f"host_commit={cfg['host_commit']}\n")
@@ -75,8 +82,8 @@ jobs:
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
           REBUILD: ${{ inputs.operation == 'rebuild' }}
           DISCOVER: ${{ github.event.schedule == '7 0 * * *' || inputs.operation == 'discover' }}
-          PUBLISH: ${{ inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '' }}
-          AUTOMAS_ICON_TOKEN: ${{ (inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != '') && (secrets.AUTOMAS_ICON_TOKEN || secrets.AUTOMAS_TOKEN) || '' }}
+          PUBLISH: ${{ inputs.operation != 'preview' && steps.compliance.outputs.mode != 'enforce' && vars.AUTOMAS_PUBLIC_URL != '' }}
+          AUTOMAS_ICON_TOKEN: ${{ (inputs.operation != 'preview' && steps.compliance.outputs.mode != 'enforce' && vars.AUTOMAS_PUBLIC_URL != '') && (secrets.AUTOMAS_ICON_TOKEN || secrets.AUTOMAS_TOKEN) || '' }}
           COMPLIANCE_MODE: ${{ steps.compliance.outputs.mode }}
           HOST_CHECKOUT_OUTCOME: ${{ steps.host_checkout.outcome }}
           HOST_SETUP_OUTCOME: ${{ steps.host_setup.outcome }}
@@ -121,12 +128,16 @@ jobs:
             compliance-evidence.json
           retention-days: 7
       - name: 发布到数据站
-        if: inputs.operation != 'preview' && vars.AUTOMAS_PUBLIC_URL != ''
+        if: inputs.operation != 'preview' && steps.compliance.outputs.mode != 'enforce' && vars.AUTOMAS_PUBLIC_URL != ''
         env:
           AUTOMAS_TOKEN: ${{ secrets.AUTOMAS_TOKEN }}
           AUTOMAS_FILE_ID: ${{ vars.AUTOMAS_FILE_ID }}
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
         run: |
+          if jq -e '.compliance_preview_only == true' collect-report.json >/dev/null; then
+            echo '当前目录仅限合规预览，禁止发布到数据站。'
+            exit 1
+          fi
           if jq -e '.requires_rebuild == true' collect-report.json >/dev/null; then
             echo '线上目录仍有内嵌头像。请手动运行 rebuild 切换发布内容。'
             exit 0
@@ -140,13 +151,14 @@ jobs:
         env:
           AUTOMAS_PUBLIC_URL: ${{ vars.AUTOMAS_PUBLIC_URL }}
           OPERATION: ${{ inputs.operation }}
+          COMPLIANCE_MODE: ${{ steps.compliance.outputs.mode }}
         run: |
           python - <<'PY'
           import json, os
           from pathlib import Path
           report = Path('collect-report.json')
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
-              if not os.environ['AUTOMAS_PUBLIC_URL'] or os.environ['OPERATION'] == 'preview':
+              if not os.environ['AUTOMAS_PUBLIC_URL'] or os.environ['OPERATION'] == 'preview' or os.environ['COMPLIANCE_MODE'] == 'enforce':
                   stream.write('只生成预览，未发布到数据站。\n')
               if report.exists():
                   stream.write('```json\n' + json.dumps(json.loads(report.read_text()), ensure_ascii=False, indent=2) + '\n```\n')

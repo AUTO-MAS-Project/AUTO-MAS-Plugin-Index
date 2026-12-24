@@ -1,5 +1,5 @@
 {
-  "packages": [],
+  "packages": ["auto-mas-monthly-card-reminder"],
   "pypi_users": [],
   "pypi_organizations": []
 }

@@ -1,5 +1,12 @@
 {
-  "packages": ["auto-mas-monthly-card-reminder"],
+  "packages": [
+    "auto-mas-hsr-adapter",
+    "auto-mas-hsr-m7a",
+    "auto-mas-hsr-sra",
+    "auto-mas-maafw-agent-env",
+    "auto-mas-maafw-runner",
+    "auto-mas-monthly-card-reminder"
+  ],
   "pypi_users": [],
   "pypi_organizations": []
 }

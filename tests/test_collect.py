@@ -89,6 +89,29 @@ def test_wire_contract_and_metadata_only_change(catalog, project):
     assert document["plugins"][0]["version"] == catalog["plugins"][0]["version"]
 
 
+@pytest.mark.parametrize(
+    ("expression", "legacy", "expected"),
+    [
+        ("MIT", "Apache-2.0", "MIT"),
+        ("invalid", " BSD-3-Clause ", "BSD-3-Clause"),
+        (None, "AGPL-3.0-or-later AND GPL-3.0", "AGPL-3.0-or-later AND GPL-3.0"),
+        ("LicenseRef-MITNC-1.0", "", "LicenseRef-MITNC-1.0"),
+        (None, "MIT\nCopyright (c) Example", ""),
+        ([], "https://example.org/LICENSE", ""),
+    ],
+)
+def test_license_refresh_replaces_legacy_text(catalog, project, expression, legacy, expected):
+    """同版本更新时清除旧目录里的协议全文，不丢弃插件或有效的复合许可。"""
+    catalog["plugins"][0]["license"] = "GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3"
+    catalog["revision"] = content_revision(catalog["plugins"])
+    project["info"].update(license_expression=expression, license=legacy)
+    document, report = collect(previous=catalog, packages=[], get=lambda _: project)
+    assert report["changed"]
+    (entry,) = validate_catalog(document)["plugins"]
+    assert entry["license"] == expected
+    assert entry["version"] == catalog["plugins"][0]["version"]
+
+
 def test_optional_plugin_field_keeps_the_published_catalog_version(catalog):
     """未知可选字段沿用已发布的 v2，字段新增后条目摘要随之更新。"""
     (original,) = catalog["plugins"]

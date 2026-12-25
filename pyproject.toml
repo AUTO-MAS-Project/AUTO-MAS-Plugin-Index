@@ -9,7 +9,7 @@ description = "Generate and publish the AUTO-MAS plugin catalog"
 requires-python = ">=3.12"
 dependencies = [
     "markdown-it-py>=3",
-    "packaging>=24",
+    "packaging>=25",
     "pillow==13.0.0",
     "urllib3>=2.2",
 ]

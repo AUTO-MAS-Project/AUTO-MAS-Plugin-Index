@@ -9,7 +9,7 @@ import string
 from email.message import Message
 from typing import Any, TypedDict
 
-from .protocol import TEXT_FIELDS
+from .protocol import TEXT_FIELDS, license_expression
 
 MARKET_GATE_TAG = "auto-mas-plugin"
 PLUGIN_ID_TAG_PREFIX = "auto-mas-id:"
@@ -80,7 +80,7 @@ def _view(
         summary = str(info.get("summary") or "")
         readme = str(info.get("description") or "")
         author = str(info.get("author") or info.get("author_email") or "")
-        license_text = str(info.get("license_expression") or info.get("license") or "")
+        license_text = license_expression(info.get("license_expression"), info.get("license"))
         raw_kw = info.get("keywords")
         raw_urls: object = info.get("project_urls") or {}
         raw_requires = info.get("requires_dist") or []
@@ -99,7 +99,7 @@ def _view(
             )
         readme = description if isinstance(description, str) else ""
         author = str(meta.get("Author") or meta.get("Author-email") or "")
-        license_text = str(meta.get("License-Expression") or meta.get("License") or "")
+        license_text = license_expression(meta.get("License-Expression"), meta.get("License"))
         raw_kw = meta.get("Keywords")
         get_all = getattr(meta, "get_all", None)
         raw_urls = (get_all("Project-URL") if callable(get_all) else None) or []

@@ -20,6 +20,7 @@ from .protocol import (
     ICON_PROJECT,
     MAX_BYTES,
     MAX_ICON_BYTES,
+    license_expression,
     rebuild_inputs,
     validate_catalog,
 )
@@ -346,6 +347,9 @@ def publish(
         raise PublishError("status document exceeds size limit")
     expected = validate_catalog(load_json_strict(content.decode("utf-8-sig")))
     validate_publish_report(report, expected, replace_revision=replace_revision)
+    for entry in expected["plugins"]:
+        if entry["license"] != license_expression(entry["license"]):
+            raise PublishError(f"{entry['package_name']}: invalid license expression in catalog")
     if any(entry.get("icon_png") is not None for entry in expected["plugins"]):
         validate_icon_target(base_url, public_url)
     if _matches(public_url, expected, get, replace_revision):

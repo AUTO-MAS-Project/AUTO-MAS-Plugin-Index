@@ -218,7 +218,7 @@ uv run pytest -q
       "homepage": "<主页地址>",
       "repository": "<源码仓库地址>",
       "author": "<作者>",
-      "license": "<许可证>",
+      "license": "<SPDX 许可证表达式或空字符串>",
       "requires_dist": ["<依赖声明>"],
       "display_name_i18n": {
         "<语言代码>": "<插件名称>"
@@ -239,6 +239,15 @@ uv run pytest -q
   ]
 }
 ```
+
+### 许可证字段
+
+采集同一发行版本时，优先读取 PyPI 的 `info.license_expression`，缺失或无效时再尝试 `info.license`。
+wheel 元数据对应 `License-Expression` 和 `License`。只接受能完整解析的单行 SPDX 表达式，
+包括复合许可和 `LicenseRef-*`。两者都不可用时，条目保留 `"license": ""`，不从正文或网址猜测许可。
+
+旧目录仍按原内容校验摘要，生成新目录时才清理旧值并重新计算 `revision`。
+许可证全文由发行包提供，目录不复制正文。
 
 ## 参与贡献
 

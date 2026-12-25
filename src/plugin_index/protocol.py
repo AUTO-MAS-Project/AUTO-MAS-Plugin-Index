@@ -7,6 +7,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
+from packaging.licenses import InvalidLicenseExpression, canonicalize_license_expression
 from packaging.version import Version
 
 PLUGIN_ID_PATTERN = re.compile(r'(?!\.{1,2}$)[^/\\:*?"<>|\s\x00-\x1f]+')
@@ -173,6 +174,21 @@ def validate_catalog(raw: object) -> dict:
     return {**raw, "plugins": entries}
 
 
+def license_expression(*candidates: object) -> str:
+    """按优先级读取完整的 SPDX 表达式，旧 License 字段可能包含整份协议。"""
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        if not text or len(text.splitlines()) != 1:
+            continue
+        try:
+            return canonicalize_license_expression(text)
+        except InvalidLicenseExpression:
+            continue
+    return ""
+
+
 def build_catalog(
     entries: list[dict],
     *,
@@ -181,6 +197,9 @@ def build_catalog(
 ) -> dict:
     """生成完整目录；内容不变时复用整个旧文档，避免刷新时间制造提交与上传。"""
     entries = validate_entries(entries)
+    # 仅清理新目录的副本。旧目录必须先按原值校验 revision。
+    for entry in entries:
+        entry["license"] = license_expression(entry["license"])
     revision = content_revision(entries)
     if previous is not None:
         previous = validate_catalog(previous)

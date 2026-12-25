@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 
 import pytest
 
-from plugin_index.protocol import build_catalog, canonical_bytes
+from plugin_index.protocol import build_catalog, canonical_bytes, content_revision
 from plugin_index.publish import PublishError, publish, publish_icon
 
 PUBLIC = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download"
@@ -84,6 +84,24 @@ def response(*, approved=True):
             "version": {"version_no": 2, "review_status": "approved" if approved else "pending"},
         },
     }
+
+
+def test_legacy_catalog_can_be_rebuilt_but_not_republished_verbatim(catalog):
+    """旧目录的原始摘要仍有效，发布前必须重新生成不含正文的目录。"""
+    catalog["plugins"][0]["license"] = "MIT\nCopyright (c) Example"
+    catalog["revision"] = content_revision(catalog["plugins"])
+    clean = build_catalog(catalog["plugins"], previous=catalog)
+    assert clean["plugins"][0]["license"] == ""
+    assert clean["revision"] != catalog["revision"]
+    with pytest.raises(PublishError, match="license"):
+        publish(
+            canonical_bytes(catalog),
+            file_id=7,
+            public_url=PUBLIC,
+            token="secret",
+            report=_report_for(catalog),
+            get=lambda *_: pytest.fail("unexpected network access"),
+        )
 
 
 @pytest.mark.parametrize("different_timestamp", [False, True])

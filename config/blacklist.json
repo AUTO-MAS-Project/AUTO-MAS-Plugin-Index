@@ -5,7 +5,8 @@
     "auto-mas-hsr-sra",
     "auto-mas-maafw-agent-env",
     "auto-mas-maafw-runner",
-    "auto-mas-monthly-card-reminder"
+    "auto-mas-monthly-card-reminder",
+    "auto-mas-general-adapter"
   ],
   "pypi_users": [],
   "pypi_organizations": []
